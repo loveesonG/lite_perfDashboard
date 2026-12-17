@@ -17,7 +17,7 @@ public:
     MysqlRuntime& operator=(MysqlRuntime&&) = delete;
 };
 
-enum class DbError { unavailable, not_found, duplicate, rejected, unknown_commit, corrupt };
+enum class DbError { unavailable, not_found, conflict, rejected, unknown_commit, corrupt };
 
 // Configuration is immutable. Each request owns its own connection and statement.
 class Store {

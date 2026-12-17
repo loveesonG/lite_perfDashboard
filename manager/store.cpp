@@ -49,7 +49,7 @@ Connection connect(const ManagerConfig& cfg) {
 [[noreturn]] void fail(MYSQL_STMT* stmt, const char* step, bool sent_insert = false) {
     const auto code = mysql_stmt_errno(stmt);
     std::fprintf(stderr, "MySQL %s error=%u\n", step, code);
-    if (code == ER_DUP_ENTRY) throw DbError::duplicate;
+    if (code == ER_LOCK_DEADLOCK || code == ER_LOCK_WAIT_TIMEOUT) throw DbError::unavailable;
     // A lost reply to an autocommitting INSERT cannot prove a rollback.
     if (sent_insert && (!code || (code >= CR_MIN_ERROR && code <= CR_MAX_ERROR)))
         throw DbError::unknown_commit;
@@ -82,6 +82,36 @@ MYSQL_BIND bind_text(char* buffer, unsigned long size, unsigned long* length = n
 MYSQL_BIND input_text(std::string& text) {
     return bind_text(text.data(), static_cast<unsigned long>(text.size()));
 }
+
+// A duplicate INSERT waited for the competing transaction to commit. With
+// autocommit enabled, this SELECT reads a new snapshot on the same connection.
+// Do not UPDATE on replay: neither received_at nor the stored sample may change.
+std::uint64_t resolve_duplicate(MYSQL* db, const v1::MonitorInfo& s) {
+    auto host = s.host_id();
+    auto key = s.sample_id();
+    std::array params{input_text(host), input_text(key)};
+    std::uint64_t id{}, total{}, available{};
+    std::int64_t ts{};
+    double cpu{};
+    std::uint32_t cores{};
+    std::array columns{bind_number(&id, MYSQL_TYPE_LONGLONG, true), bind_number(&ts, MYSQL_TYPE_LONGLONG),
+                       bind_number(&cpu, MYSQL_TYPE_DOUBLE), bind_number(&cores, MYSQL_TYPE_LONG, true),
+                       bind_number(&total, MYSQL_TYPE_LONGLONG, true), bind_number(&available, MYSQL_TYPE_LONGLONG, true)};
+    const auto stmt = prepare(db,
+        "SELECT id,ts,cpu_percent,logical_cpu_count,mem_total_bytes,mem_available_bytes "
+        "FROM server_performance WHERE host_id=? AND sample_id=?");
+    if (mysql_stmt_bind_param(stmt.get(), params.data()) || mysql_stmt_execute(stmt.get()) ||
+        mysql_stmt_bind_result(stmt.get(), columns.data())) fail(stmt.get(), "lookup duplicate");
+    const int result = mysql_stmt_fetch(stmt.get());
+    if (result == MYSQL_NO_DATA) throw DbError::unknown_commit;
+    if (result != 0) fail(stmt.get(), "fetch duplicate");
+    if (!id) throw DbError::corrupt;
+    // Binary DOUBLE round-trips exactly. A tolerance could accept a different sample.
+    if (ts != s.ts_ms() || cpu != s.cpu_percent().value() || cores != s.logical_cpu_count() ||
+        total != s.mem_total_bytes() || available != s.mem_available_bytes().value())
+        throw DbError::conflict;
+    return id;
+}
 } // namespace
 
 std::uint64_t Store::insert(const v1::MonitorInfo& s) const {
@@ -102,7 +132,11 @@ std::uint64_t Store::insert(const v1::MonitorInfo& s) const {
         "INSERT INTO server_performance (host_id,sample_id,ts,received_at,cpu_percent,"
         "logical_cpu_count,mem_total_bytes,mem_available_bytes) VALUES (?,?,?,UTC_TIMESTAMP(3),?,?,?,?)");
     if (mysql_stmt_bind_param(stmt.get(), parameters.data())) fail(stmt.get(), "bind insert");
-    if (mysql_stmt_execute(stmt.get())) fail(stmt.get(), "execute insert", true);
+    if (mysql_stmt_execute(stmt.get())) {
+        // Let the unique index arbitrate concurrent writers, not a preflight SELECT.
+        if (mysql_stmt_errno(stmt.get()) == ER_DUP_ENTRY) return resolve_duplicate(db.get(), s);
+        fail(stmt.get(), "execute insert", true);
+    }
     const auto id = mysql_stmt_insert_id(stmt.get());
     if (mysql_stmt_affected_rows(stmt.get()) != 1 || !id) throw DbError::unknown_commit;
     return id;

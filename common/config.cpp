@@ -1,6 +1,7 @@
 #include "common/config.hpp"
 #include "common/number.hpp"
 #include "common/sample.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
 #include <fstream>
@@ -92,9 +93,14 @@ WorkerConfig parse_worker_config(std::istream& in) {
     w.host = take(cfg, "host_id");
     w.interval = std::chrono::milliseconds(number(cfg, "interval_ms", 5000, 100, 86400000));
     w.count = number(cfg, "count", 0, 0, 1000000000);
-    finish(cfg);
     if (!valid_host(w.host) || w.client.deadline >= w.interval)
         throw std::invalid_argument("invalid host_id or deadline_ms >= interval_ms");
+    w.max_attempts = number(cfg, "max_attempts", 3, 1, 5);
+    w.backoff = std::chrono::milliseconds(number(cfg, "backoff_ms", 100, 1, 1000));
+    const auto cap = static_cast<std::uint32_t>(w.interval.count() - 1);
+    const auto fallback = std::min(cap, static_cast<std::uint32_t>(2 * w.client.deadline.count()));
+    w.retry_budget = std::chrono::milliseconds(number(cfg, "retry_budget_ms", fallback, 1, cap));
+    finish(cfg);
     return w;
 }
 WorkerConfig worker_config(const std::string& file) {

@@ -1,0 +1,141 @@
+// Explicit live test. Use a new host prefix and an isolated Manager, never a production database.
+#include "common/config.hpp"
+#include "common/rpc.hpp"
+#include "common/sample.hpp"
+#include "monitor.grpc.pb.h"
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <future>
+#include <iostream>
+#include <latch>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using Code = grpc::StatusCode;
+using Sample = lite::v1::MonitorInfo;
+struct Response {
+    Code code;
+    std::uint64_t id;
+};
+void check(bool ok, const char* reason) {
+    if (!ok) throw std::runtime_error(reason);
+}
+Sample make_sample(const std::string& host) {
+    Sample s;
+    s.set_host_id(host);
+    s.set_sample_id(lite::new_sample_id());
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    s.set_ts_ms(std::chrono::duration_cast<std::chrono::milliseconds>(now).count());
+    s.mutable_cpu_percent()->set_value(100.0 / 3.0);
+    s.set_logical_cpu_count(4);
+    s.set_mem_total_bytes(8192);
+    s.mutable_mem_available_bytes()->set_value(4096);
+    return s;
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    check(argc == 3 || (argc == 4 && std::string(argv[3]) == "repeat"), "usage: replay_test QUERY.conf HOST [repeat]");
+    const auto config = lite::client_config(argv[1]);
+    const std::string host = argv[2];
+    check(lite::valid_host(host), "invalid test host");
+    const auto channel = lite::make_channel(config);
+    const auto push = lite::v1::PushService::NewStub(channel);
+    const auto query = lite::v1::QueryService::NewStub(channel);
+    const auto send = [&](const Sample& s) {
+        grpc::ClientContext ctx;
+        lite::prepare(ctx, config);
+        lite::v1::PushReply ack;
+        const auto status = push->Push(&ctx, s, &ack);
+        check(status.ok() ? lite::valid_ack(s, ack) : (!ack.record_id() && ack.sample_id().empty()), "bad ACK");
+        return Response{status.error_code(), ack.record_id()};
+    };
+    const auto latest = [&](const std::string& name, Code expected) {
+        grpc::ClientContext ctx;
+        lite::prepare(ctx, config);
+        lite::v1::LatestRequest filter;
+        filter.set_host_id(name);
+        lite::v1::Record row;
+        const auto status = query->GetLatest(&ctx, filter, &row);
+        check(status.error_code() == expected, "unexpected GetLatest status; use fresh test hosts");
+        if (status.ok()) check(row.record_id() && lite::valid_sample(row.sample()) && row.sample().host_id() == name,
+                               "bad query record");
+        return row;
+    };
+    if (argc == 4) {
+        const auto row = latest(host, Code::OK);
+        const auto reply = send(row.sample());
+        check(reply.code == Code::OK && reply.id == row.record_id(), "replay changed ID");
+        std::cout << "repeat record_id=" << reply.id << " sample_id=" << row.sample().sample_id() << '\n';
+        return 0;
+    }
+    check(lite::valid_host(host + "-other"), "test prefix too long");
+    for (const auto& name : {host, host + "-other", host + "-race"}) latest(name, Code::NOT_FOUND);
+
+    // Concurrent calls share the stub, but each has an independent context, reply and input copy.
+    const auto race = [&](const Sample& a, const Sample& b, bool mixed) {
+        constexpr std::size_t count = 8;
+        std::latch start(1);
+        std::vector<std::future<Response>> replies;
+        replies.reserve(count);
+        try {
+            for (std::size_t i = 0; i < count; ++i)
+                replies.push_back(std::async(std::launch::async, [&, s = (i % 2 ? b : a)] {
+                    start.wait();
+                    return send(s);
+                }));
+        } catch (...) {
+            start.count_down();
+            throw;
+        }
+        start.count_down();
+        std::vector<Response> results;
+        for (auto& f : replies) results.push_back(f.get());
+        const auto row = latest(a.host_id(), Code::OK);
+        const auto stored = row.sample().SerializeAsString();
+        std::size_t successes = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const bool winner = (i % 2 ? b : a).SerializeAsString() == stored;
+            const auto [code, id] = results[i];
+            check(winner ? (code == Code::OK && id == row.record_id()) : (code == Code::ALREADY_EXISTS && !id),
+                  "concurrent ACK disagrees with stored winner");
+            if (winner) ++successes;
+        }
+        check(successes == (mixed ? count / 2 : count), "incorrect number of winners");
+        std::cout << (mixed ? "mixed" : "identical") << " ok=" << successes << " conflict=" << count - successes
+                  << " record_id=" << row.record_id() << " sample_id=" << a.sample_id() << '\n';
+        return row.record_id();
+    };
+
+    const auto original = make_sample(host);
+    const auto id = race(original, original, false);
+    const auto reject = [&](auto change) {
+        auto modified = original;
+        change(modified);
+        check(lite::valid_sample(modified) && send(modified).code == Code::ALREADY_EXISTS, "changed content accepted");
+    };
+    reject([](Sample& s) { s.set_ts_ms(s.ts_ms() + 1); });
+    reject([](Sample& s) { s.mutable_cpu_percent()->set_value(std::nextafter(s.cpu_percent().value(), 100.0)); });
+    reject([](Sample& s) { s.set_logical_cpu_count(5); });
+    reject([](Sample& s) { s.set_mem_total_bytes(8193); });
+    reject([](Sample& s) { s.mutable_mem_available_bytes()->set_value(4095); });
+    const auto unchanged = latest(host, Code::OK);
+    check(unchanged.record_id() == id && unchanged.sample().SerializeAsString() == original.SerializeAsString(),
+          "conflict changed existing row");
+    auto other = original;
+    other.set_host_id(host + "-other");
+    const auto separate = send(other);
+    check(separate.code == Code::OK && separate.id != id, "same key crossed host boundary");
+    std::cout << "fields_rejected=5 other_record_id=" << separate.id << '\n';
+    const auto a = make_sample(host + "-race");
+    auto b = a;
+    b.mutable_cpu_percent()->set_value(25.0);
+    race(a, b, true);
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

@@ -13,7 +13,10 @@ struct WorkerConfig {
     ClientConfig client;
     std::string host;
     std::chrono::milliseconds interval{5000};
-    std::uint32_t count{}; // Push attempts, including failed RPCs. Zero means continuous.
+    std::uint32_t count{}; // Logical samples, not wire attempts. Zero means continuous.
+    std::uint32_t max_attempts{3}; // Includes the first call.
+    std::chrono::milliseconds backoff{100};
+    std::chrono::milliseconds retry_budget{4000};
 };
 struct ManagerConfig {
     std::string listen;

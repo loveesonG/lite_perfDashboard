@@ -7,10 +7,10 @@ grpc::Status database_status(DbError error) {
     using Code = grpc::StatusCode;
     switch (error) {
     case DbError::not_found: return {Code::NOT_FOUND, "no record for this host"};
-    case DbError::duplicate: return {Code::ALREADY_EXISTS, "sample key already exists"};
+    case DbError::conflict: return {Code::ALREADY_EXISTS, "sample key reused with different content"};
     case DbError::unavailable: return {Code::UNAVAILABLE, "database unavailable"};
     case DbError::rejected: return {Code::INTERNAL, "database operation failed"};
-    case DbError::unknown_commit: return {Code::UNKNOWN, "write outcome unknown"};
+    case DbError::unknown_commit: return {Code::UNKNOWN, "write outcome unknown", commit_unknown};
     case DbError::corrupt: return {Code::DATA_LOSS, "invalid stored sample"};
     }
     return {Code::INTERNAL, "database error"};

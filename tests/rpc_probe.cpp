@@ -91,7 +91,10 @@ int main(int argc, char** argv) try {
         const auto first_row = latest(host, Code::OK);
         if (first_row.record_id() != first || first_row.sample().SerializeAsString() != s.SerializeAsString())
             throw std::runtime_error("explicit zero did not round-trip");
-        send("duplicate", s, Code::ALREADY_EXISTS);
+        if (send("replay", s, Code::OK) != first) throw std::runtime_error("replay returned new ID");
+        auto conflict = s;
+        conflict.set_ts_ms(s.ts_ms() + 1);
+        send("conflict", conflict, Code::ALREADY_EXISTS);
         auto tied = s;
         tied.set_sample_id(lite::new_sample_id());
         tied.mutable_cpu_percent()->set_value(100);

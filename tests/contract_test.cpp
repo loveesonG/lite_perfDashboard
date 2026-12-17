@@ -24,6 +24,21 @@ int main() {
     std::istringstream input(base + "count=5\n");
     const auto config = lite::parse_worker_config(input);
     check(config.count == 5 && config.interval == 5s && config.client.deadline == 2s, "defaults");
+    check(config.max_attempts == 3 && config.backoff == 100ms && config.retry_budget == 4s, "retry defaults");
+    std::istringstream fast(base + "interval_ms=1000\ndeadline_ms=700\n");
+    check(lite::parse_worker_config(fast).retry_budget == 999ms, "budget capped by interval");
+    std::istringstream short_rpc(base + "deadline_ms=20\n");
+    check(lite::parse_worker_config(short_rpc).retry_budget == 40ms, "budget from deadline");
+    std::istringstream single(base + "max_attempts=1\nbackoff_ms=1\nretry_budget_ms=1\n");
+    const auto once = lite::parse_worker_config(single);
+    check(once.max_attempts == 1 && once.backoff == 1ms && once.retry_budget == 1ms, "retry minima");
+    std::istringstream upper(base + "max_attempts=5\nbackoff_ms=1000\nretry_budget_ms=4999\n");
+    const auto top = lite::parse_worker_config(upper);
+    check(top.max_attempts == 5 && top.backoff == 1s && top.retry_budget == 4999ms, "retry maxima");
+    for (const auto* bad : {"max_attempts=0", "max_attempts=6", "max_attempts=2x", "backoff_ms=0",
+                            "backoff_ms=1001", "retry_budget_ms=0", "retry_budget_ms=5000",
+                            "retry_budget_ms=5001", "max_attempts=1\nmax_attempts=2"})
+        bad_config(base + bad + "\n");
     bad_config(base + "count=3x\n");
     bad_config(base + "host_id=Other\n");
     bad_config(base + "interval_ms=1000\n");

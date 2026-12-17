@@ -28,7 +28,8 @@
 | --- | --- |
 | `proto/monitor.proto` | `lite.v1` 的消息、`PushService.Push` 和 `QueryService.GetLatest` |
 | `worker/procfs.cpp` | 从输入流解析 CPU 与内存，维护 CPU 相邻窗口 |
-| `worker/main.cpp` | 定时采集、生成样本、调用 Push、核对应答 |
+| `worker/main.cpp` | 定时采集、生成样本、输出每帧最终结果与各次调用状态 |
+| `worker/retry.hpp`、`worker/retry.cpp` | 单帧发送、应答核对、错误分类、指数退避与时间预算 |
 | `common/config.cpp` | 严格解析配置，校验端点和密码文件权限 |
 | `common/sample.cpp`、`common/rpc.hpp` | 样本校验、采样键、JSON、通道与期限 |
 | `manager/main.cpp`、`manager/services.cpp` | 注册同步服务、请求校验、状态码映射与停机 |
@@ -70,7 +71,7 @@ cmake --build build --parallel 2
 ctest --test-dir build --output-on-failure
 ```
 
-`BUILD_TESTING` 默认开启。`collectors` 测试固定样本和 Linux 实机读取；`contract` 测试配置、字段存在性、边界数值和应答匹配。它们不连接数据库。`rpc_probe` 会发出真实请求，故意不注册为自动运行的单测。
+`BUILD_TESTING` 默认开启。`collectors` 测试固定样本和 Linux 实机读取；`contract` 测试配置、字段存在性、边界数值和应答匹配；`retry` 使用虚拟时钟检验重试次数、期限截断、退避、中断和错误分类。三组单测不连接数据库。`rpc_probe`、`replay_test`、`ack_loss_server` 会发送或转发真实请求，只供手工集成验证，不注册进 CTest。使用 `-DBUILD_TESTING=OFF` 可去掉测试程序。
 
 ## 准备独立数据库
 
@@ -164,7 +165,10 @@ lite_query latest --host HOST --config QUERY.conf [--json]
 | Worker、Query | `deadline_ms` | 默认 2000，范围 1–60000；Worker 要求小于采样周期 |
 | Worker | `host_id` | 必填，1–64 个 ASCII 字母、数字、点、下划线或连字符；区分大小写 |
 | Worker | `interval_ms` | 采样周期，默认 5000，范围 100–86400000 |
-| Worker | `count` | 默认 0 表示持续运行；示例为 5，计入失败上报，不计预热与无效窗口 |
+| Worker | `count` | 默认 0 表示持续运行；示例为 5，按逻辑帧计数，包含最终失败的帧，不计预热、无效窗口及额外尝试 |
+| Worker | `max_attempts` | 默认 3，范围 1–5，包括首次调用；设为 1 关闭重试 |
+| Worker | `backoff_ms` | 初始退避上限，默认 100，范围 1–1000，单位毫秒 |
+| Worker | `retry_budget_ms` | 每帧全部调用和等待的总预算，范围 1 至 `interval_ms - 1`；省略时取 `min(interval_ms - 1, 2 × deadline_ms)`，示例显式指定 4000 |
 | Manager | `listen` | 必填，回环监听地址；所有端点均拒绝端口 0 和预留的 50051 |
 | Manager | `db_socket` | 专用本地 MySQL socket 绝对路径 |
 | Manager | `db_user` | 专用应用账号，非 root |
@@ -177,22 +181,38 @@ lite_query latest --host HOST --config QUERY.conf [--json]
 - **内存**：`MemTotal`、`MemAvailable` 的 kB 乘以 1024 得到字节。不能以 `MemFree` 替代可用量；可用量可以为零。核数由 `sysconf(_SC_NPROCESSORS_ONLN)` 获取。
 - **时间**：使用单调时钟调度，错过周期不批量补发。`ts_ms` 是采样窗口结束时的 UTC Unix 毫秒，数据库列为 `ts`。`received_at` 由数据库 UTC 时钟写入。两者的差值包含时钟偏差，不能直接当成网络延迟。
 - **字段存在性**：CPU 和可用内存采用 Protobuf 包装类型，缺失不等于零。非有限 CPU、越界值、缺字段、总内存或核数为零、可用量大于总量会被拒绝。
-- **持久化**：一帧一条 InnoDB 自动提交语句。每次 RPC 独占连接和语句，作用域结束后释放。只有写入影响一行且获得非零主键才返回成功。`(host_id, sample_id)` 是唯一键；`sample_id` 是发送前生成的 128 位随机数，用 32 个小写十六进制字符表示。
+- **持久化**：每次 RPC 独占 MySQL 连接和语句，作用域结束后释放。首次写入采用单条 InnoDB 自动提交 INSERT，检查影响行数为一且主键非零。`(host_id, sample_id)` 是唯一键；`sample_id` 是发送前生成的 128 位随机数，用 32 个小写十六进制字符表示。
 - **最新记录**：按主机过滤后使用 `ORDER BY ts DESC, id DESC LIMIT 1`，与 `(host_id, ts, id)` 索引对应。相同毫秒取较大主键，迟到的旧样本不会覆盖更新采样。自增主键可能有空洞，不可用最大主键代替总行数。
+
+### v0.2.0：同一帧如何安全重试
+
+**超时不等于回滚。** 例如数据库已提交第 4 帧，但 Worker 没收到成功应答。Worker 不重新采集、不重算时间、不换 `sample_id`，而是用原样本发起下一次 Push。Manager 仍先执行参数化 INSERT，由唯一索引裁决并发写入。只有遇到重复键，才在同一连接上用完整的 `(host_id, sample_id)` 查询已提交的记录。
+
+- `ts`、CPU 数值、在线核数、总内存和可用内存全都一致时，返回原来的 `record_id`。CPU 用二进制 DOUBLE 数值精确比较，不设容差。同一 `sample_id` 在不同主机下相互独立。
+- 任一业务字段不同，拒绝冲突请求。两种情况都不执行 UPDATE，不改原始数据或 `received_at`，不需要 UPDATE 权限。遇到重复键却查不到对应行时也不返回假成功。
+- v0.1.0 已有该唯一键，不需要更换表结构或协议。**先升级 Manager 再升级 Worker**，旧 Manager 对相同内容的重放也会返回冲突。若暂时不能升级 Manager，可先设 `max_attempts=1`。
+
+每帧结束时间取“开始发送时刻 + 总预算”和“下一个采样时间点”中较早的一个，使用单调时钟计时。每次调用都新建 `ClientContext`，期限不超过 `deadline_ms` 或剩余时间。退避上限从 `backoff_ms` 起逐次翻倍，最多 1000 ms；实际等待在上限的一半（向上取整）到上限之间随机取整。若退避后不足 1 ms，不再等待重发。库级自动重试关闭，等待连接也消耗本次期限。
+
+例如示例配置中，第一次调用若耗尽 2000 ms，退避 50–100 ms 后，第二次最多还剩约 1900–1950 ms。**3 是次数上限，不保证一定调用 3 次**。预算限制的是发起新调用和设置的期限，不是强制中断服务端 SQL 或保证进程实时调度。收到停止信号可以中断退避，已发出的同步 RPC 按自身期限收尾。
+
+每个逻辑帧仅输出一条 `push`。`attempt` 是帧序号，`rpc_attempts` 是本帧的调用次数，`rpc_codes` 按顺序保留底层状态码，`grpc_code` 是核对应答后的最终结果。例如 `attempt=1, rpc_attempts=2, rpc_codes=[4,0], grpc_code=0, ok=true` 表示首帧超时后恢复，按成功计一次。错误 ACK 可能出现 `rpc_codes=[0]` 但 `grpc_code=15`。如果开始发送前已错过周期，可能出现零次调用、空状态列表和最终超时。
 
 ### 失败语义
 
-| 情况 | gRPC 状态 | 行为 |
+| 情况 | gRPC 状态 | Worker 行为 |
 | --- | --- | --- |
-| 非法样本或非法主机名 | `INVALID_ARGUMENT` | 不进入写入路径 |
-| 合法主机没有记录 | `NOT_FOUND` | 与数据库故障区分 |
-| 重复的主机与采样键 | `ALREADY_EXISTS` | 不插入第二行 |
-| 数据库无法连接 | `UNAVAILABLE` | 不返回成功主键 |
-| 明确拒写，例如缺少 INSERT 权限 | `INTERNAL` | 不返回成功主键 |
-| 写出后连接中断，无法确认提交 | `UNKNOWN` | 不假定已回滚 |
-| 客户端超过期限 | `DEADLINE_EXCEEDED` | 数据可能已经提交 |
+| 首次写入或同键同内容 | `OK` | 核对非零主键及样本键后结束该帧 |
+| 非法样本或非法主机名 | `INVALID_ARGUMENT` | 不重试，不写库 |
+| 合法主机没有记录 | `NOT_FOUND` | 查询结果，与数据库故障区分 |
+| 同键但内容不同 | `ALREADY_EXISTS` | 不重试，不改旧行 |
+| 数据库不可用、死锁或锁等待超时 | `UNAVAILABLE` | 预算内重试 |
+| 明确拒写，例如缺少 INSERT 权限 | `INTERNAL` | 不重试，不返回成功主键 |
+| 无法确认提交 | `UNKNOWN` | 仅在 `error_details` 等于 `lite.v1.commit_unknown` 时重试，其他 `UNKNOWN` 不重试 |
+| 调用超时 | `DEADLINE_EXCEEDED` | 可能已经提交，在预算内原样重试 |
+| RPC 成功但 ACK 的主键为零或样本键不符 | `DATA_LOSS` | 本地判失败，不重试，不输出成功主键 |
 
-本版只提供数据库唯一键保护，不自动重发旧帧。RPC 超时不等于数据库没有写入；排查时保留原始 `sample_id`，不要用新键重造同一次采样。Worker 在下一周期继续采集，不依赖上一帧 ACK 推进 CPU 基线。
+其余错误不自动重试。总预算或次数耗尽后，不再尝试该帧，下一周期继续采集。CPU 基线不依赖 ACK。**保证的是唯一键对应的记录保留期间至多一行业务数据，不保证每帧必达。** 进程退出或网络长期中断可能丢帧；没有跨进程的持久化重发队列。排障时用原始主机和样本键查库，不用新键重造同一次采样。
 
 ## 对账与故障验证
 
@@ -210,20 +230,46 @@ FROM server_performance WHERE host_id = @host ORDER BY ts, id;
 
 五帧通过条件：5 条成功 ACK、5 个不同样本键、5 条新增记录；逐条比较 ID、时间、CPU、核数和内存。再将 `lite_query` 查回的完整样本与第 5 帧比较。不要只看行数或进程是否存活。
 
-**仅在自己的空白测试库运行以下集成程序。** `ordering` 插入合成记录；不要对持续运行的业务主机别名重复执行。其余故障场景需先按下表准备对应环境。
+**仅在自己的空白测试库运行以下集成程序。** `ordering` 和 `replay_test` 会插入合成记录。首次运行使用全新的主机别名；仅 `repeat` 模式需要已有测试记录。其余故障场景先按下表准备对应环境。
 
 ```bash
 ./build/rpc_probe config/query.example test-invalid-01 invalid
 ./build/rpc_probe config/query.example test-order-01 ordering
+./build/replay_test config/query.example test-race-01
+./build/lite_query latest --host test-race-01 --config config/query.example --json
+./build/replay_test config/query.example test-race-01 repeat
 ```
 
 | 验收动作 | 预期 |
 | --- | --- |
 | `invalid` | 9 种非法帧及非法查询返回 `INVALID_ARGUMENT`，未知主机返回 `NOT_FOUND`，不新增行 |
-| `ordering` | 合法零值回读、重复键拒绝、同毫秒排序、迟到旧帧；最终只有 3 条记录 |
+| `ordering` | 合法零值回读、相同重放返回原主键、冲突被拒绝、同毫秒排序和迟到旧帧；共 3 行 |
+| `replay_test` | 8 个并发相同请求共享一个主键；逐一修改五个业务字段均被拒绝；`-other` 主机可以独立写同一键；`-race` 主机两种内容各发 4 次，4 次成功、4 次冲突。三个主机合计 3 行 |
+| `replay_test ... repeat` | 读回并重发指定测试主机的最新样本，返回原主键；用上面的 SQL 分别在重放前后核对 `received_at` 和整行内容不变 |
 | Manager 使用只有 SELECT 的独立测试账号，执行 `rpc_probe config/query.example test-ro-01 denied` | 可以查询；写入返回 `INTERNAL`，无成功主键、无新增行；恢复正常账号后可写 |
 | 指向不存在的测试 socket，执行 `rpc_probe config/query.example test-db-01 unavailable` | 查询和写入都返回 `UNAVAILABLE` |
 | Worker 连续运行，单独暂停测试 Manager 一个完整周期后恢复 | 失败可见，不重启 Worker 即可继续发送新样本 |
+
+### 可控复现：已提交但第一次 ACK 丢失
+
+保持隔离的 Manager 和转发运行。在主机 A 的第一个终端启动一次性测试代理。它只在本机随机端口监听，限定一个测试主机名。第一次收到真实 Manager 的成功应答后，代理打印 `COMMITTED`，但不把应答交给 Worker；收到完全相同的第二次请求后再次转发，检查原主键并输出 `REPLAY`。生产程序没有故障注入开关。
+
+```bash
+./build/ack_loss_server config/query.example test-ack-01
+```
+
+在 A 的另一个终端执行下面的命令，输入刚才 `READY port=` 后的数字。代理只等 35 秒，超时后重新启动，并换用未测试过的主机名。配置中的 `endpoint` 指向代理，代理的 `QUERY.conf` 则指向真实 Manager 的转发端口，二者不能混用。
+
+```bash
+read -r -p '测试代理端口: ' PORT
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] || exit 1
+CONF=$(mktemp) || exit 1
+printf 'endpoint=127.0.0.1:%s\nhost_id=test-ack-01\ninterval_ms=5000\ndeadline_ms=2000\ncount=1\nmax_attempts=3\nretry_budget_ms=4000\n' "$PORT" > "$CONF"
+./build/lite_worker "$CONF"
+./build/lite_query latest --host test-ack-01 --config config/query.example --json
+```
+
+通过条件：代理两次打印的 `record_id` 和 `sample_id` 相同，Worker 仅输出一帧，`rpc_codes` 为 `[4,0]`、`ok` 为 `true`，查询主键与之相同。用前面的 SQL 将 `@host` 改为 `test-ack-01`，确认仅一行。这里第一次超时来自 Worker 自己的真实期限，不是伪造一个失败码；若上游本身没能在第一次期限内确认写入，本次实验不能算通过。
 
 ## 排错与边界
 

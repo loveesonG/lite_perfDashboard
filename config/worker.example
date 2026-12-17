@@ -3,5 +3,9 @@ endpoint=127.0.0.1:50052
 host_id=linux-node-01
 interval_ms=5000
 deadline_ms=2000
-# Attempts, not successes. 0 runs continuously. Initial CPU warmup is not sent.
+# Logical samples, not wire attempts. 0 runs continuously. CPU warmup is not sent.
 count=5
+# Per sample: initial RPC included, exponential backoff with jitter, total time budget.
+max_attempts=3
+backoff_ms=100
+retry_budget_ms=4000

@@ -3,6 +3,7 @@
 #include "common/sample.hpp"
 #include "monitor.grpc.pb.h"
 #include "worker/procfs.hpp"
+#include "worker/retry.hpp"
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -52,24 +53,23 @@ std::optional<lite::v1::MonitorInfo> collect(lite::CpuWindow& window, const std:
     return s;
 }
 
-bool push(lite::v1::PushService::Stub& stub, const lite::ClientConfig& client,
-          const lite::v1::MonitorInfo& sample, std::uint64_t attempt) {
-    grpc::ClientContext context;
-    lite::prepare(context, client);
-    lite::v1::PushReply ack;
-    const auto status = stub.Push(&context, sample, &ack);
-    const bool success = status.ok() && lite::valid_ack(sample, ack);
-    std::cout << "{\"event\":\"push\",\"attempt\":" << attempt
-              << ",\"grpc_code\":" << status.error_code() << ",\"ok\":" << (success ? "true" : "false")
+void report(const lite::v1::MonitorInfo& sample, std::uint64_t frame, const lite::Delivery& result) {
+    std::cout << "{\"event\":\"push\",\"attempt\":" << frame
+              << ",\"rpc_attempts\":" << result.attempts << ",\"rpc_codes\":[";
+    for (std::size_t i = 0; i < result.attempts; ++i)
+        std::cout << (i ? "," : "") << result.codes[i];
+    std::cout << "],\"grpc_code\":" << result.status.error_code()
+              << ",\"ok\":" << (result.status.ok() ? "true" : "false")
               << ",\"sample\":" << lite::sample_json(sample);
-    if (success) {
-        std::cout << ",\"record_id\":" << ack.record_id() << ",\"ack_sample_id\":\"" << ack.sample_id() << '"';
+    if (result.status.ok()) {
+        std::cout << ",\"record_id\":" << result.ack.record_id()
+                  << ",\"ack_sample_id\":\"" << result.ack.sample_id() << '"';
     } else {
-        std::cerr << (status.ok() ? "invalid ACK" : "Push failed") << " attempt=" << attempt
-                  << " grpc_code=" << status.error_code() << '\n';
+        if (result.interrupted) std::cout << ",\"interrupted\":true";
+        std::cerr << "Push failed attempt=" << frame << " grpc_code=" << result.status.error_code()
+                  << " rpc_attempts=" << result.attempts << '\n';
     }
     std::cout << '}' << std::endl;
-    return success;
 }
 
 int run(const lite::WorkerConfig& config) {
@@ -86,13 +86,18 @@ int run(const lite::WorkerConfig& config) {
     (void)window.observe(first);
     auto tick = Clock::now() + config.interval;
     std::cout << "{\"event\":\"warmup\",\"interval_ms\":" << config.interval.count() << '}' << std::endl;
-    std::uint64_t attempts = 0, failures = 0;
+    const lite::WaitUntil wait = [&stops](lite::RetryTime until) { return wait_for_tick(stops, until); };
+    std::uint64_t frames = 0, failures = 0;
     unsigned consecutive_misses = 0;
-    while ((config.count == 0 || attempts < config.count) && wait_for_tick(stops, tick)) {
+    while ((config.count == 0 || frames < config.count) && wait(tick)) {
         const auto sample = collect(window, config.host);
         if (sample && lite::valid_sample(*sample)) {
             consecutive_misses = 0;
-            if (!push(*stub, config.client, *sample, ++attempts)) ++failures;
+            // All attempts use this immutable sample, including its original ID and timestamp.
+            const auto result = lite::send_sample(*stub, *sample, config, tick + config.interval, wait);
+            report(*sample, ++frames, result);
+            if (!result.status.ok()) ++failures;
+            if (result.interrupted) break;
         } else {
             std::cerr << "no valid sample; skipped window\n";
             if (config.count && ++consecutive_misses >= 3) return 2;
@@ -105,7 +110,7 @@ int run(const lite::WorkerConfig& config) {
             std::cerr << "skipped late ticks=" << missed << '\n';
         }
     }
-    return failures || (config.count && attempts != config.count) ? 1 : 0;
+    return failures || (config.count && frames != config.count) ? 1 : 0;
 }
 } // namespace
 
