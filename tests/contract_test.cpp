@@ -1,4 +1,5 @@
 #include "common/config.hpp"
+#include "common/query.hpp"
 #include "common/sample.hpp"
 #include <chrono>
 #include <iostream>
@@ -121,5 +122,23 @@ int main() {
     check(!lite::valid_sample(s), "uppercase key");
     s.set_sample_id("abc");
     check(!lite::valid_sample(s), "short key");
-    std::cout << "PASS config, presence, ranges, IDs, ACK matching\n";
+    lite::v1::HistoryRequest history;
+    history.set_from_ms(100);
+    history.set_to_ms(200);
+    history.set_limit(lite::history_max);
+    auto& cursor = *history.mutable_cursor();
+    cursor.set_ts_ms(100);
+    cursor.set_record_id(7);
+    cursor.set_upper_id(7);
+    check(lite::valid_history(history), "inclusive history lower bound");
+    cursor.set_ts_ms(200);
+    check(!lite::valid_history(history), "exclusive history upper bound");
+    cursor.set_ts_ms(199);
+    cursor.set_upper_id(6);
+    check(!lite::valid_history(history), "cursor above page watermark");
+    check(lite::is_online(16000, 1000, 15000) && !lite::is_online(16001, 1000, 15000), "offline threshold boundary");
+    check(lite::is_online(1000, 1001, 15000) && !lite::is_online(1000, 0, 15000), "clock rollback and absent receipt");
+    check(lite::health_score(100, 100) == 0 && lite::health_score(0, 0) == 100 &&
+          lite::health_score(20, 40) == 70, "score endpoints and weighting");
+    std::cout << "PASS config, presence, ranges, IDs, ACK matching, history bounds, offline cutoff, score\n";
 }

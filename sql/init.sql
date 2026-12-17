@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS server_performance (
     PRIMARY KEY (id),
     UNIQUE KEY uq_host_sample (host_id, sample_id),
     KEY idx_host_time (host_id, ts, id),
+    KEY idx_host_received (host_id, received_at, id),
     CHECK (ts > 0 AND logical_cpu_count > 0),
     CHECK (cpu_percent BETWEEN 0 AND 100),
     CHECK (mem_total_bytes > 0 AND mem_available_bytes <= mem_total_bytes)

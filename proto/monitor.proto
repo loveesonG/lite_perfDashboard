@@ -59,4 +59,49 @@ message Record {
   MonitorInfo sample = 2;
 }
 service PushService { rpc Push(MonitorInfo) returns (PushReply); }
-service QueryService { rpc GetLatest(LatestRequest) returns (Record); }
+message HistoryCursor {
+  int64 ts_ms = 1;
+  uint64 record_id = 2;
+  uint64 upper_id = 3;
+}
+message HistoryRequest {
+  string host_id = 1;
+  int64 from_ms = 2; // Inclusive; 0 means unbounded.
+  int64 to_ms = 3; // Exclusive; 0 means unbounded.
+  uint32 limit = 4; // Default 50; maximum 200.
+  HistoryCursor cursor = 5;
+}
+message HistoryReply {
+  repeated Record records = 1;
+  HistoryCursor next_cursor = 2;
+}
+message HealthRequest { string host_id = 1; }
+message HostHealth {
+  string host_id = 1;
+  bool online = 2;
+  int64 last_received_ms = 3;
+  uint64 record_id = 4;
+  int64 sample_ts_ms = 5;
+  double cpu_percent = 6;
+  double memory_used_percent = 7;
+  google.protobuf.DoubleValue score = 8; // Absent while offline.
+}
+message HealthReply {
+  int64 as_of_ms = 1;
+  uint32 offline_after_ms = 2;
+  HostHealth host = 3;
+}
+message RankingRequest { uint32 limit = 1; } // Default 20; maximum 100.
+message RankingReply {
+  int64 as_of_ms = 1;
+  uint32 offline_after_ms = 2;
+  repeated HostHealth hosts = 3; // Online only; best score first.
+  uint64 online_count = 4;
+  uint64 offline_count = 5;
+}
+service QueryService {
+  rpc GetLatest(LatestRequest) returns (Record);
+  rpc GetHistory(HistoryRequest) returns (HistoryReply);
+  rpc GetHealth(HealthRequest) returns (HealthReply);
+  rpc GetRanking(RankingRequest) returns (RankingReply);
+}

@@ -25,6 +25,9 @@ public:
     explicit Store(ManagerConfig config) : config_(std::move(config)) {}
     [[nodiscard]] std::uint64_t insert(const v1::MonitorInfo& sample) const;
     [[nodiscard]] v1::Record latest(const std::string& host) const;
+    [[nodiscard]] v1::HistoryReply history(const v1::HistoryRequest& request) const;
+    [[nodiscard]] v1::HealthReply health(const std::string& host) const;
+    [[nodiscard]] v1::RankingReply ranking(std::uint32_t limit) const;
 private:
     ManagerConfig config_;
 };

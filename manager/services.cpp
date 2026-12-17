@@ -1,5 +1,6 @@
 #include "manager/services.hpp"
 #include "common/sample.hpp"
+#include "common/query.hpp"
 
 namespace lite {
 namespace {
@@ -40,5 +41,38 @@ grpc::Status QueryService::GetLatest(grpc::ServerContext*, const v1::LatestReque
     return database_status(error);
 } catch (...) {
     return {grpc::StatusCode::INTERNAL, "read failed"};
+}
+grpc::Status QueryService::GetHistory(grpc::ServerContext*, const v1::HistoryRequest* r,
+                                      v1::HistoryReply* reply) try {
+    if (!valid_host(r->host_id()) || !valid_history(*r))
+        return {grpc::StatusCode::INVALID_ARGUMENT, "invalid history request"};
+    *reply = store_.history(*r);
+    return grpc::Status::OK;
+} catch (DbError error) {
+    return database_status(error);
+} catch (...) {
+    return {grpc::StatusCode::INTERNAL, "history read failed"};
+}
+
+grpc::Status QueryService::GetHealth(grpc::ServerContext*, const v1::HealthRequest* r,
+                                     v1::HealthReply* reply) try {
+    if (!valid_host(r->host_id())) return {grpc::StatusCode::INVALID_ARGUMENT, "invalid host"};
+    *reply = store_.health(r->host_id());
+    return grpc::Status::OK;
+} catch (DbError error) {
+    return database_status(error);
+} catch (...) {
+    return {grpc::StatusCode::INTERNAL, "health read failed"};
+}
+
+grpc::Status QueryService::GetRanking(grpc::ServerContext*, const v1::RankingRequest* r,
+                                      v1::RankingReply* reply) try {
+    if (r->limit() > ranking_max) return {grpc::StatusCode::INVALID_ARGUMENT, "invalid ranking limit"};
+    *reply = store_.ranking(r->limit() ? r->limit() : ranking_default);
+    return grpc::Status::OK;
+} catch (DbError error) {
+    return database_status(error);
+} catch (...) {
+    return {grpc::StatusCode::INTERNAL, "ranking read failed"};
 }
 } // namespace lite

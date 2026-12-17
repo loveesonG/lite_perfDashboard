@@ -23,6 +23,7 @@ struct ManagerConfig {
     std::string socket;
     std::string user;
     std::string password;
+    std::uint32_t offline_after_ms{15000};
 };
 [[nodiscard]] WorkerConfig parse_worker_config(std::istream& in);
 [[nodiscard]] WorkerConfig worker_config(const std::string& file);

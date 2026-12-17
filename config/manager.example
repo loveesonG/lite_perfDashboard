@@ -5,3 +5,5 @@ db_socket=/run/lite-mysql/mysql.sock
 db_user=lite_perf_app
 # A single line, owned by the Manager user, mode 0600. Never put it in Git.
 db_password_file=/run/lite-manager/mysql.key
+# Milliseconds since the last new receipt; default 15000 (three 5 s intervals).
+offline_after_ms=15000

@@ -122,6 +122,7 @@ ManagerConfig manager_config(const std::string& file) {
     m.socket = take(cfg, "db_socket");
     m.user = take(cfg, "db_user");
     const auto path = take(cfg, "db_password_file");
+    m.offline_after_ms = number(cfg, "offline_after_ms", 15000, 100, 86400000);
     finish(cfg);
     if (m.socket.front() != '/' || m.socket.size() >= sizeof(sockaddr_un::sun_path) ||
         !valid_host(m.user) || m.user == "root" || path.front() != '/')
