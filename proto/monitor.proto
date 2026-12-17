@@ -11,6 +11,43 @@ message MonitorInfo {
   uint64 mem_total_bytes = 5;
   google.protobuf.UInt64Value mem_available_bytes = 6;
   string sample_id = 7; // 128 bits as 32 lowercase hexadecimal characters.
+  ProcfsMetrics procfs = 8; // Absent on v0.2 writers and existing rows.
+}
+message CoreCpu {
+  uint32 cpu_id = 1;
+  double percent = 2;
+}
+message LoadAverage {
+  double one = 1;
+  double five = 2;
+  double fifteen = 3;
+}
+message DiskRate {
+  uint32 major = 1;
+  uint32 minor = 2;
+  string name = 3;
+  double read_bytes_per_sec = 4;
+  double write_bytes_per_sec = 5;
+  double reads_per_sec = 6;
+  double writes_per_sec = 7;
+}
+message NetRate {
+  string name = 1;
+  double rx_bytes_per_sec = 2;
+  double tx_bytes_per_sec = 3;
+  double rx_packets_per_sec = 4;
+  double tx_packets_per_sec = 5;
+}
+message SoftirqRate {
+  string name = 1;
+  double events_per_sec = 2;
+}
+message ProcfsMetrics {
+  repeated CoreCpu cores = 1; // Numeric CPU ID order, no invalid windows.
+  LoadAverage load = 2;
+  repeated DiskRate disks = 3; // Ordered by (major, minor).
+  repeated NetRate interfaces = 4; // Ascending ASCII name.
+  repeated SoftirqRate softirqs = 5; // Per vector, summed over matched CPU columns.
 }
 message PushReply {
   uint64 record_id = 1;

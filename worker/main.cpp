@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <stdexcept>
 #include <unistd.h>
+#include <utility>
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -30,28 +31,95 @@ bool wait_for_tick(const sigset_t& stops, Clock::time_point tick) {
         if (errno != EINTR && errno != EAGAIN) throw std::runtime_error("timer failed");
     }
 }
-std::optional<lite::CpuTicks> read_cpu() {
-    std::ifstream stat("/proc/stat");
-    return lite::parse_cpu(stat);
+template<class Value>
+Value read_proc(const char* path, Value (*parse)(std::istream&)) {
+    std::ifstream file(path);
+    return parse(file);
 }
-std::optional<lite::v1::MonitorInfo> collect(lite::CpuWindow& window, const std::string& host) {
-    const auto cpu = window.observe(read_cpu());
-    const auto end = std::chrono::system_clock::now().time_since_epoch();
-    std::ifstream info("/proc/meminfo");
-    const auto mem = lite::parse_memory(info);
-    const long online = ::sysconf(_SC_NPROCESSORS_ONLN);
-    if (!cpu || !mem || online <= 0 || online > std::numeric_limits<std::uint32_t>::max())
-        return std::nullopt;
-    lite::v1::MonitorInfo s;
-    s.set_host_id(host);
-    s.set_ts_ms(std::chrono::duration_cast<std::chrono::milliseconds>(end).count());
-    s.set_sample_id(lite::new_sample_id());
-    s.mutable_cpu_percent()->set_value(*cpu);
-    s.set_logical_cpu_count(static_cast<std::uint32_t>(online));
-    s.set_mem_total_bytes(mem->total_bytes);
-    s.mutable_mem_available_bytes()->set_value(mem->available_bytes);
-    return s;
-}
+
+class Elapsed {
+public:
+    double next() {
+        const auto now = Clock::now();
+        const auto before = std::exchange(previous_, now);
+        return before ? std::chrono::duration<double>(now - *before).count() : 0;
+    }
+private:
+    std::optional<Clock::time_point> previous_;
+};
+
+class Collector {
+public:
+    std::optional<lite::v1::MonitorInfo> collect(const std::string& host, bool warmup = false) {
+        const auto stat = read_proc("/proc/stat", lite::parse_cpus);
+        if (warmup && !stat.total) throw std::runtime_error("cannot establish CPU baseline");
+        const auto cpu = cpu_.observe(stat.total);
+        const auto cores = cores_.observe(stat.cores);
+        const auto load = read_proc("/proc/loadavg", lite::parse_load);
+        auto disks = read_proc("/proc/diskstats", lite::parse_disks);
+        const auto disk_rates = disks_.observe(std::move(disks), disk_clock_.next());
+        auto net = read_proc("/proc/net/dev", lite::parse_interfaces);
+        const auto net_rates = net_.observe(std::move(net), net_clock_.next());
+        auto soft = read_proc("/proc/softirqs", lite::parse_softirqs);
+        const auto soft_rates = soft_.observe(std::move(soft), soft_clock_.next());
+        if (!cpu) return std::nullopt;
+        const auto mem = read_proc("/proc/meminfo", lite::parse_memory);
+        const long online = ::sysconf(_SC_NPROCESSORS_ONLN);
+        const auto end = std::chrono::system_clock::now().time_since_epoch();
+        if (!mem || online <= 0 || online > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
+
+        lite::v1::MonitorInfo s;
+        s.set_host_id(host);
+        s.set_ts_ms(std::chrono::duration_cast<std::chrono::milliseconds>(end).count());
+        s.set_sample_id(lite::new_sample_id());
+        s.mutable_cpu_percent()->set_value(*cpu);
+        s.set_logical_cpu_count(static_cast<std::uint32_t>(online));
+        s.set_mem_total_bytes(mem->total_bytes);
+        s.mutable_mem_available_bytes()->set_value(mem->available_bytes);
+        auto& p = *s.mutable_procfs();
+        for (const auto& [id, percent] : cores) {
+            auto& item = *p.add_cores();
+            item.set_cpu_id(id);
+            item.set_percent(percent);
+        }
+        if (load) {
+            p.mutable_load()->set_one((*load)[0]);
+            p.mutable_load()->set_five((*load)[1]);
+            p.mutable_load()->set_fifteen((*load)[2]);
+        }
+        for (const auto& [id, rate] : disk_rates) {
+            auto& item = *p.add_disks();
+            item.set_major(id.first);
+            item.set_minor(id.second);
+            item.set_name(rate.name);
+            item.set_read_bytes_per_sec(rate.values[0]);
+            item.set_write_bytes_per_sec(rate.values[1]);
+            item.set_reads_per_sec(rate.values[2]);
+            item.set_writes_per_sec(rate.values[3]);
+        }
+        for (const auto& [name, rate] : net_rates) {
+            auto& item = *p.add_interfaces();
+            item.set_name(name);
+            item.set_rx_bytes_per_sec(rate[0]);
+            item.set_tx_bytes_per_sec(rate[1]);
+            item.set_rx_packets_per_sec(rate[2]);
+            item.set_tx_packets_per_sec(rate[3]);
+        }
+        for (const auto& [name, rate] : soft_rates) {
+            auto& item = *p.add_softirqs();
+            item.set_name(name);
+            item.set_events_per_sec(rate);
+        }
+        return s;
+    }
+private:
+    lite::CpuWindow cpu_;
+    lite::CoreWindows cores_;
+    lite::DiskWindow disks_;
+    lite::NetWindow net_;
+    lite::SoftirqWindow soft_;
+    Elapsed disk_clock_, net_clock_, soft_clock_;
+};
 
 void report(const lite::v1::MonitorInfo& sample, std::uint64_t frame, const lite::Delivery& result) {
     std::cout << "{\"event\":\"push\",\"attempt\":" << frame
@@ -80,17 +148,15 @@ int run(const lite::WorkerConfig& config) {
     if (::pthread_sigmask(SIG_BLOCK, &stops, nullptr) != 0)
         throw std::runtime_error("cannot block shutdown signals");
     auto stub = lite::v1::PushService::NewStub(lite::make_channel(config.client));
-    lite::CpuWindow window;
-    const auto first = read_cpu();
-    if (!first) throw std::runtime_error("cannot establish CPU baseline");
-    (void)window.observe(first);
+    Collector collector;
+    (void)collector.collect(config.host, true);
     auto tick = Clock::now() + config.interval;
     std::cout << "{\"event\":\"warmup\",\"interval_ms\":" << config.interval.count() << '}' << std::endl;
     const lite::WaitUntil wait = [&stops](lite::RetryTime until) { return wait_for_tick(stops, until); };
     std::uint64_t frames = 0, failures = 0;
     unsigned consecutive_misses = 0;
     while ((config.count == 0 || frames < config.count) && wait(tick)) {
-        const auto sample = collect(window, config.host);
+        const auto sample = collector.collect(config.host);
         if (sample && lite::valid_sample(*sample)) {
             consecutive_misses = 0;
             // All attempts use this immutable sample, including its original ID and timestamp.

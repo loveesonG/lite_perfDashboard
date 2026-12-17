@@ -1,8 +1,8 @@
 # lite_perfDashboard
 
-一个用 C++20 实现的 Linux 主机性能监控系统。普通用户运行的 Worker 读取真实的 `/proc`，通过 gRPC 把整机 CPU 和内存快照发给 Manager。Manager 将每次有效采样保存为一条 MySQL 记录。查询端只调用 RPC，不需要数据库账号。
+一个用 C++20 实现的 Linux 主机性能监控系统。普通用户 Worker 通过 gRPC 上报整机与逐核 CPU、系统负载、内存、磁盘、网卡和软中断指标。Manager 将每次有效采样保存为一条 MySQL 记录，查询端不需要数据库账号。
 
-**最小验证目标**：在主机 A 连续上报 5 个有效时间窗，在主机 B 查到 5 条对应记录，再从 A 查回第 5 条。首个 CPU 快照只建立基线，不是一次上报。
+**v0.3.0 双机验收目标**：两台 Linux 主机用不同别名，同时采集并上报到同一 Manager。各取得 6 条 ACK，与 SQL 行逐条对账，并从两端分别查回两个别名的最后一帧。首个计数器快照仅预热。
 
 - [数据流与目录](#数据流与目录)
 - [构建与单元测试](#构建与单元测试)
@@ -17,7 +17,7 @@
 
 ```text
 主机 A                                           主机 B
-/proc/stat + /proc/meminfo + sysconf
+/proc/stat、meminfo、loadavg、diskstats、net/dev、softirqs + sysconf
             │
         lite_worker ── Push ───┐             ┌── lite_manager ── Unix socket ── MySQL
                                ├─ SSH 转发 ──┤        │                    server_performance
@@ -27,7 +27,7 @@
 | 文件或目录 | 责任 |
 | --- | --- |
 | `proto/monitor.proto` | `lite.v1` 的消息、`PushService.Push` 和 `QueryService.GetLatest` |
-| `worker/procfs.cpp` | 从输入流解析 CPU 与内存，维护 CPU 相邻窗口 |
+| `worker/procfs.cpp` | 解析 procfs，按实例键维护相邻窗口、计算差分 |
 | `worker/main.cpp` | 定时采集、生成样本、输出每帧最终结果与各次调用状态 |
 | `worker/retry.hpp`、`worker/retry.cpp` | 单帧发送、应答核对、错误分类、指数退避与时间预算 |
 | `common/config.cpp` | 严格解析配置，校验端点和密码文件权限 |
@@ -115,6 +115,8 @@ printf '本次配置目录：%s\n' "$LITE_DIR"
 
 `db_socket` 和 `db_password_file` 必须是绝对路径。密码文件必须是当前运行用户拥有的普通文件，其他用户和组不可读写；不接受符号链接。Manager 不使用数据库 root 账号。数据库名固定为 `lite_perf_dashboard`。
 
+**从 v0.2 升级**：备份并验证专用库，停写后由 schema owner 在目标 socket 上只运行一次 `sql/migrate_v003.sql`。新安装只运行 `sql/init.sql`，不要再跑迁移。`init.sql` 不修改现有表。旧行保留 `procfs_wire=NULL`，不回填。先启动 v0.3 Manager 并核对旧行可读，再切换 Worker；旧 Worker 可继续上报，旧 Manager 会忽略新指标，所以不要先升 Worker。应用权限仍只需 `SELECT, INSERT`。
+
 ## 运行与跨机连接
 
 ### 1. 主机 B：启动 Manager
@@ -176,9 +178,14 @@ lite_query latest --host HOST --config QUERY.conf [--json]
 
 ## 采样与存储语义
 
-- **CPU**：仅取 `/proc/stat` 名称恰为 `cpu` 的整机汇总行。读取 `user nice system idle iowait irq softirq steal`，先对相邻 `uint64_t` 计数器做差，再转换为浮点。`guest`、`guest_nice` 已包含在前两项，不重复相加。
+- **CPU**：`/proc/stat` 的 `cpu` 行独立计算整机值；逐核按实际 `cpuN` 编号匹配，允许编号不连续。读取 `user nice system idle iowait irq softirq steal`，先对相邻 `uint64_t` 计数器做差，再转浮点；不重复加 `guest`、`guest_nice`。热插拔后的新核必须预热。
 - **口径**：`CPU% = 100 × (总增量 − Δidle − Δiowait) / 总增量`。`steal` 计入主机压力。计数回退、总增量为零或缺失快照时不伪造 0%；合法 0% 是有效样本。首帧或丢失快照后的首个成功快照只建立基线。
 - **内存**：`MemTotal`、`MemAvailable` 的 kB 乘以 1024 得到字节。不能以 `MemFree` 替代可用量；可用量可以为零。核数由 `sysconf(_SC_NPROCESSORS_ONLN)` 获取。
+- **负载**：`/proc/loadavg` 的 1、5、15 分钟负载原值，不除以核数，不是百分比。
+- **磁盘**：`/proc/diskstats` 按 `(major, minor)` 和设备名匹配；内核计数扇区按 512 B 换算。返回读写 B/s 与完成操作次数/s。包括整盘和分区，不能直接求和为主机总吞吐。
+- **网卡**：`/proc/net/dev` 按接口名匹配，分别输出 RX/TX B/s 与包/s，包括 `lo`；不把桥接、虚拟设备和物理接口简单相加。
+- **软中断**：`/proc/softirqs` 按类型及 CPU 编号匹配；先对逐核整数计数做差，再求和除以经过秒数，得到每类型事件/s。不是 CPU 时间，也不是硬件中断。
+- **缺失**：各类速率使用对应 procfs 读取结束的实际单调时钟间隔。新出现、消失、计数回退或读失败的项不填零；可恢复后重新预热。列表为空表示无有效项；`load` 缺省表示读不到，零负载仍会输出。`procfs` 缺省只用于旧样本。
 - **时间**：使用单调时钟调度，错过周期不批量补发。`ts_ms` 是采样窗口结束时的 UTC Unix 毫秒，数据库列为 `ts`。`received_at` 由数据库 UTC 时钟写入。两者的差值包含时钟偏差，不能直接当成网络延迟。
 - **字段存在性**：CPU 和可用内存采用 Protobuf 包装类型，缺失不等于零。非有限 CPU、越界值、缺字段、总内存或核数为零、可用量大于总量会被拒绝。
 - **持久化**：每次 RPC 独占 MySQL 连接和语句，作用域结束后释放。首次写入采用单条 InnoDB 自动提交 INSERT，检查影响行数为一且主键非零。`(host_id, sample_id)` 是唯一键；`sample_id` 是发送前生成的 128 位随机数，用 32 个小写十六进制字符表示。
@@ -188,9 +195,9 @@ lite_query latest --host HOST --config QUERY.conf [--json]
 
 **超时不等于回滚。** 例如数据库已提交第 4 帧，但 Worker 没收到成功应答。Worker 不重新采集、不重算时间、不换 `sample_id`，而是用原样本发起下一次 Push。Manager 仍先执行参数化 INSERT，由唯一索引裁决并发写入。只有遇到重复键，才在同一连接上用完整的 `(host_id, sample_id)` 查询已提交的记录。
 
-- `ts`、CPU 数值、在线核数、总内存和可用内存全都一致时，返回原来的 `record_id`。CPU 用二进制 DOUBLE 数值精确比较，不设容差。同一 `sample_id` 在不同主机下相互独立。
+- `ts`、CPU 数值、在线核数、总内存、可用内存和整个 `procfs` 指标一致时，返回原来的 `record_id`。CPU 用二进制 DOUBLE 精确比较；`procfs` 以排序后的 Protobuf 字节精确比较。其 BLOB 与基础字段由同一条 INSERT 写入，不会独立提交。同一 `sample_id` 在不同主机下相互独立。逐指标 SQL 检索不在本阶段范围内。
 - 任一业务字段不同，拒绝冲突请求。两种情况都不执行 UPDATE，不改原始数据或 `received_at`，不需要 UPDATE 权限。遇到重复键却查不到对应行时也不返回假成功。
-- v0.1.0 已有该唯一键，不需要更换表结构或协议。**先升级 Manager 再升级 Worker**，旧 Manager 对相同内容的重放也会返回冲突。若暂时不能升级 Manager，可先设 `max_attempts=1`。
+- v0.1.0 已有该唯一键；v0.2 引入重放支持。v0.3 升级顺序是迁移专用库、启用新版 Manager、再启用新版 Worker。不要向 v0.1 Manager 依赖重放；必要时用 `max_attempts=1` 过渡。
 
 每帧结束时间取“开始发送时刻 + 总预算”和“下一个采样时间点”中较早的一个，使用单调时钟计时。每次调用都新建 `ClientContext`，期限不超过 `deadline_ms` 或剩余时间。退避上限从 `backoff_ms` 起逐次翻倍，最多 1000 ms；实际等待在上限的一半（向上取整）到上限之间随机取整。若退避后不足 1 ms，不再等待重发。库级自动重试关闭，等待连接也消耗本次期限。
 
@@ -228,7 +235,7 @@ SELECT id, sample_id, ts, cpu_percent, logical_cpu_count,
 FROM server_performance WHERE host_id = @host ORDER BY ts, id;
 ```
 
-五帧通过条件：5 条成功 ACK、5 个不同样本键、5 条新增记录；逐条比较 ID、时间、CPU、核数和内存。再将 `lite_query` 查回的完整样本与第 5 帧比较。不要只看行数或进程是否存活。
+双机验收时两台 Worker 使用不同 `host_id`，并配置 `count=6`、`interval_ms=3000`；远端使用 SSH 回环转发，Manager 所在主机直接走回环。不要求启动在完全相同的毫秒，但应检查同一数据库时钟下两组 `received_at` 首末区间实际相交、对应帧接收时间相近。逐主机核对 6 个样本键、6 条 ACK 和 6 条新增 SQL 行；对 `HEX(procfs_wire)` 按 `lite.v1.ProcfsMetrics` 解码比对，或用 `protoc --encode=lite.v1.ProcfsMetrics` 从日志中的指标重编码对账。从两端分别查询两个别名，确认各自最后一帧（含所有指标）。不要只比行数。
 
 **仅在自己的空白测试库运行以下集成程序。** `ordering` 和 `replay_test` 会插入合成记录。首次运行使用全新的主机别名；仅 `repeat` 模式需要已有测试记录。其余故障场景先按下表准备对应环境。
 
@@ -244,7 +251,7 @@ FROM server_performance WHERE host_id = @host ORDER BY ts, id;
 | --- | --- |
 | `invalid` | 9 种非法帧及非法查询返回 `INVALID_ARGUMENT`，未知主机返回 `NOT_FOUND`，不新增行 |
 | `ordering` | 合法零值回读、相同重放返回原主键、冲突被拒绝、同毫秒排序和迟到旧帧；共 3 行 |
-| `replay_test` | 8 个并发相同请求共享一个主键；逐一修改五个业务字段均被拒绝；`-other` 主机可以独立写同一键；`-race` 主机两种内容各发 4 次，4 次成功、4 次冲突。三个主机合计 3 行 |
+| `replay_test` | 8 个并发相同请求共享一个主键；逐一修改 11 处（含各指标组与存在性）均被拒绝；相同键可由 `-other` 主机独立使用；`-race` 的两种内容各发 4 次，4 次成功、4 次冲突。三个主机合计 3 行 |
 | `replay_test ... repeat` | 读回并重发指定测试主机的最新样本，返回原主键；用上面的 SQL 分别在重放前后核对 `received_at` 和整行内容不变 |
 | Manager 使用只有 SELECT 的独立测试账号，执行 `rpc_probe config/query.example test-ro-01 denied` | 可以查询；写入返回 `INTERNAL`，无成功主键、无新增行；恢复正常账号后可写 |
 | 指向不存在的测试 socket，执行 `rpc_probe config/query.example test-db-01 unavailable` | 查询和写入都返回 `UNAVAILABLE` |
@@ -277,4 +284,4 @@ printf 'endpoint=127.0.0.1:%s\nhost_id=test-ack-01\ninterval_ms=5000\ndeadline_m
 - `NOT_FOUND`：检查主机别名大小写、是否已经过了首个完整 CPU 时间窗，以及上报是否取得成功 ACK。
 - `INTERNAL`：查看 Manager 端数字错误码，例如 MySQL `1142` 表示缺少所需表权限。不要将数据库明文错误、配置或口令回传给远程调用者。
 - 使用未插桩的 Ubuntu gRPC 1.30.2 二进制库时，ASan 可能改变 gRPC 头文件中的互斥量布局。仅在确认此组合时为**整个检查构建**增加 `-DGRPC_ASAN_SUPPRESSED` 以对齐 ABI，业务代码仍启用 `-fsanitize=address,undefined`。不要把该宏加入普通 Release。
-- 本项目提供主机级 CPU、内存、在线核数及最新记录查询；不是容器配额监控。尚不包含历史分页、排名、持久化离线队列、eBPF、GPU 或 Web 展示。仓库不包含真实端点、运行配置、数据库转储或验收日志。
+- 本项目提供主机级 procfs 指标及最新记录查询，不做容器配额监控。尚不包含历史分页、排名、持久化离线队列、eBPF、GPU 或 Web 展示。仓库不包含真实端点、运行配置、数据库转储或验收日志。

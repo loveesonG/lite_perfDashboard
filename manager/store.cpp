@@ -1,5 +1,8 @@
 #include "manager/store.hpp"
 #include "common/sample.hpp"
+#include "common/metric_limits.hpp"
+#include <type_traits>
+#include <utility>
 #include <mysql.h>
 #include <errmsg.h>
 #include <mysqld_error.h>
@@ -83,6 +86,42 @@ MYSQL_BIND input_text(std::string& text) {
     return bind_text(text.data(), static_cast<unsigned long>(text.size()));
 }
 
+using MysqlBool = std::remove_pointer_t<decltype(MYSQL_BIND{}.is_null)>;
+
+// Avoid allocating a maximum-sized buffer per request. Read the exact length
+// with the binary protocol, then fetch the BLOB by column on the current row.
+struct BlobColumn {
+    unsigned long length{};
+    MysqlBool is_null{};
+    MysqlBool truncated{};
+    MYSQL_BIND bind() {
+        MYSQL_BIND b{};
+        b.buffer_type = MYSQL_TYPE_BLOB;
+        b.length = &length;
+        b.is_null = &is_null;
+        b.error = &truncated;
+        return b;
+    }
+    std::string read(MYSQL_STMT* stmt, unsigned int column) const {
+        if (length > max_procfs_bytes) throw DbError::corrupt;
+        std::string data(length, '\0');
+        if (length) {
+            MYSQL_BIND b{};
+            b.buffer_type = MYSQL_TYPE_BLOB;
+            b.buffer = data.data();
+            b.buffer_length = length;
+            if (mysql_stmt_fetch_column(stmt, &b, column, 0)) fail(stmt, "fetch procfs blob");
+        }
+        return data;
+    }
+};
+
+void check_fetched(MYSQL_STMT* stmt, int result, const BlobColumn& blob) {
+    if (result == MYSQL_DATA_TRUNCATED) {
+        if (!blob.truncated) throw DbError::corrupt;
+    } else if (result != 0) fail(stmt, "fetch");
+}
+
 // A duplicate INSERT waited for the competing transaction to commit. With
 // autocommit enabled, this SELECT reads a new snapshot on the same connection.
 // Do not UPDATE on replay: neither received_at nor the stored sample may change.
@@ -94,21 +133,25 @@ std::uint64_t resolve_duplicate(MYSQL* db, const v1::MonitorInfo& s) {
     std::int64_t ts{};
     double cpu{};
     std::uint32_t cores{};
+    BlobColumn blob;
     std::array columns{bind_number(&id, MYSQL_TYPE_LONGLONG, true), bind_number(&ts, MYSQL_TYPE_LONGLONG),
                        bind_number(&cpu, MYSQL_TYPE_DOUBLE), bind_number(&cores, MYSQL_TYPE_LONG, true),
-                       bind_number(&total, MYSQL_TYPE_LONGLONG, true), bind_number(&available, MYSQL_TYPE_LONGLONG, true)};
+                       bind_number(&total, MYSQL_TYPE_LONGLONG, true), bind_number(&available, MYSQL_TYPE_LONGLONG, true),
+                       blob.bind()};
     const auto stmt = prepare(db,
-        "SELECT id,ts,cpu_percent,logical_cpu_count,mem_total_bytes,mem_available_bytes "
+        "SELECT id,ts,cpu_percent,logical_cpu_count,mem_total_bytes,mem_available_bytes,procfs_wire "
         "FROM server_performance WHERE host_id=? AND sample_id=?");
     if (mysql_stmt_bind_param(stmt.get(), params.data()) || mysql_stmt_execute(stmt.get()) ||
         mysql_stmt_bind_result(stmt.get(), columns.data())) fail(stmt.get(), "lookup duplicate");
     const int result = mysql_stmt_fetch(stmt.get());
     if (result == MYSQL_NO_DATA) throw DbError::unknown_commit;
-    if (result != 0) fail(stmt.get(), "fetch duplicate");
+    check_fetched(stmt.get(), result, blob);
     if (!id) throw DbError::corrupt;
-    // Binary DOUBLE round-trips exactly. A tolerance could accept a different sample.
+    // No maps or unknown fields in procfs. Validated order gives canonical bytes.
     if (ts != s.ts_ms() || cpu != s.cpu_percent().value() || cores != s.logical_cpu_count() ||
-        total != s.mem_total_bytes() || available != s.mem_available_bytes().value())
+        total != s.mem_total_bytes() || available != s.mem_available_bytes().value() ||
+        (blob.is_null != 0) == s.has_procfs() ||
+        (s.has_procfs() && blob.read(stmt.get(), 6) != s.procfs().SerializeAsString()))
         throw DbError::conflict;
     return id;
 }
@@ -124,13 +167,22 @@ std::uint64_t Store::insert(const v1::MonitorInfo& s) const {
     auto cores = s.logical_cpu_count();
     auto total = s.mem_total_bytes();
     auto available = s.mem_available_bytes().value();
+    auto bytes = s.has_procfs() ? s.procfs().SerializeAsString() : std::string{};
+    auto size = static_cast<unsigned long>(bytes.size());
+    MysqlBool is_null = !s.has_procfs();
+    MYSQL_BIND blob{};
+    blob.buffer_type = MYSQL_TYPE_BLOB;
+    blob.buffer = bytes.data();
+    blob.buffer_length = size;
+    blob.length = &size;
+    blob.is_null = &is_null;
     std::array parameters{input_text(host), input_text(key), bind_number(&ts, MYSQL_TYPE_LONGLONG),
                           bind_number(&cpu, MYSQL_TYPE_DOUBLE), bind_number(&cores, MYSQL_TYPE_LONG, true),
                           bind_number(&total, MYSQL_TYPE_LONGLONG, true),
-                          bind_number(&available, MYSQL_TYPE_LONGLONG, true)};
+                          bind_number(&available, MYSQL_TYPE_LONGLONG, true), blob};
     const auto stmt = prepare(db.get(),
         "INSERT INTO server_performance (host_id,sample_id,ts,received_at,cpu_percent,"
-        "logical_cpu_count,mem_total_bytes,mem_available_bytes) VALUES (?,?,?,UTC_TIMESTAMP(3),?,?,?,?)");
+        "logical_cpu_count,mem_total_bytes,mem_available_bytes,procfs_wire) VALUES (?,?,?,UTC_TIMESTAMP(3),?,?,?,?,?)");
     if (mysql_stmt_bind_param(stmt.get(), parameters.data())) fail(stmt.get(), "bind insert");
     if (mysql_stmt_execute(stmt.get())) {
         // Let the unique index arbitrate concurrent writers, not a preflight SELECT.
@@ -153,18 +205,20 @@ v1::Record Store::latest(const std::string& host) const {
     double cpu{};
     std::array<char, 33> key{};
     unsigned long key_size{};
+    BlobColumn blob;
     std::array columns{bind_number(&id, MYSQL_TYPE_LONGLONG, true),
                        bind_text(key.data(), key.size(), &key_size), bind_number(&ts, MYSQL_TYPE_LONGLONG),
                        bind_number(&cpu, MYSQL_TYPE_DOUBLE), bind_number(&cores, MYSQL_TYPE_LONG, true),
-                       bind_number(&total, MYSQL_TYPE_LONGLONG, true), bind_number(&available, MYSQL_TYPE_LONGLONG, true)};
+                       bind_number(&total, MYSQL_TYPE_LONGLONG, true), bind_number(&available, MYSQL_TYPE_LONGLONG, true),
+                       blob.bind()};
     const auto stmt = prepare(db.get(),
-        "SELECT id,sample_id,ts,cpu_percent,logical_cpu_count,mem_total_bytes,mem_available_bytes "
+        "SELECT id,sample_id,ts,cpu_percent,logical_cpu_count,mem_total_bytes,mem_available_bytes,procfs_wire "
         "FROM server_performance WHERE host_id=? ORDER BY ts DESC,id DESC LIMIT 1");
     if (mysql_stmt_bind_param(stmt.get(), &parameter) || mysql_stmt_execute(stmt.get()) ||
         mysql_stmt_bind_result(stmt.get(), columns.data())) fail(stmt.get(), "select");
     const int result = mysql_stmt_fetch(stmt.get());
     if (result == MYSQL_NO_DATA) throw DbError::not_found;
-    if (result != 0) fail(stmt.get(), "fetch");
+    check_fetched(stmt.get(), result, blob);
     if (id == 0 || key_size != 32) throw DbError::corrupt;
     v1::Record row;
     row.set_record_id(id);
@@ -176,6 +230,8 @@ v1::Record Store::latest(const std::string& host) const {
     sample.set_logical_cpu_count(cores);
     sample.set_mem_total_bytes(total);
     sample.mutable_mem_available_bytes()->set_value(available);
+    if (!blob.is_null && !sample.mutable_procfs()->ParseFromString(blob.read(stmt.get(), 7)))
+        throw DbError::corrupt;
     if (!valid_sample(sample)) throw DbError::corrupt;
     return row;
 }

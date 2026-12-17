@@ -12,6 +12,7 @@ CREATE TABLE IF NOT EXISTS server_performance (
     logical_cpu_count INT UNSIGNED NOT NULL,
     mem_total_bytes BIGINT UNSIGNED NOT NULL,
     mem_available_bytes BIGINT UNSIGNED NOT NULL,
+    procfs_wire MEDIUMBLOB NULL COMMENT 'Serialized lite.v1.ProcfsMetrics; NULL for v0.2 frames',
     PRIMARY KEY (id),
     UNIQUE KEY uq_host_sample (host_id, sample_id),
     KEY idx_host_time (host_id, ts, id),

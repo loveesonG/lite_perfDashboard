@@ -110,7 +110,19 @@ int main(int argc, char** argv) try {
         return row.record_id();
     };
 
-    const auto original = make_sample(host);
+    auto original = make_sample(host);
+    auto& metrics = *original.mutable_procfs();
+    metrics.add_cores()->set_percent(37);
+    metrics.mutable_load()->set_one(1.25);
+    auto& disk = *metrics.add_disks();
+    disk.set_name("vda");
+    disk.set_read_bytes_per_sec(128.25);
+    auto& net = *metrics.add_interfaces();
+    net.set_name("eth0");
+    net.set_rx_bytes_per_sec(12.5);
+    auto& softirq = *metrics.add_softirqs();
+    softirq.set_name("NET_RX");
+    softirq.set_events_per_sec(2.5);
     const auto id = race(original, original, false);
     const auto reject = [&](auto change) {
         auto modified = original;
@@ -122,6 +134,15 @@ int main(int argc, char** argv) try {
     reject([](Sample& s) { s.set_logical_cpu_count(5); });
     reject([](Sample& s) { s.set_mem_total_bytes(8193); });
     reject([](Sample& s) { s.mutable_mem_available_bytes()->set_value(4095); });
+    reject([](Sample& s) { s.clear_procfs(); });
+    reject([](Sample& s) { s.mutable_procfs()->mutable_cores(0)->set_percent(38); });
+    reject([](Sample& s) { s.mutable_procfs()->mutable_load()->set_one(1.5); });
+    reject([](Sample& s) { s.mutable_procfs()->mutable_disks(0)->set_read_bytes_per_sec(128.5); });
+    reject([](Sample& s) { s.mutable_procfs()->mutable_interfaces(0)->set_rx_bytes_per_sec(12.75); });
+    reject([](Sample& s) { s.mutable_procfs()->mutable_softirqs(0)->set_events_per_sec(3.5); });
+    auto invalid = original;
+    invalid.mutable_procfs()->add_cores()->set_cpu_id(0);
+    check(send(invalid).code == Code::INVALID_ARGUMENT, "invalid M2 payload accepted");
     const auto unchanged = latest(host, Code::OK);
     check(unchanged.record_id() == id && unchanged.sample().SerializeAsString() == original.SerializeAsString(),
           "conflict changed existing row");
@@ -129,7 +150,7 @@ int main(int argc, char** argv) try {
     other.set_host_id(host + "-other");
     const auto separate = send(other);
     check(separate.code == Code::OK && separate.id != id, "same key crossed host boundary");
-    std::cout << "fields_rejected=5 other_record_id=" << separate.id << '\n';
+    std::cout << "fields_rejected=11 other_record_id=" << separate.id << '\n';
     const auto a = make_sample(host + "-race");
     auto b = a;
     b.mutable_cpu_percent()->set_value(25.0);

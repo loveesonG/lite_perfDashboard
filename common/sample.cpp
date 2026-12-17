@@ -1,4 +1,6 @@
 #include "common/sample.hpp"
+#include "common/metric_limits.hpp"
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -19,15 +21,92 @@ bool valid_host(std::string_view host) {
         });
 }
 
+namespace {
+bool nonnegative(double value) { return std::isfinite(value) && value >= 0; }
+bool percent(double value) { return nonnegative(value) && value <= 100; }
+
+template<class Message>
+bool known_fields(const Message& row) {
+    return row.GetReflection()->GetUnknownFields(row).empty();
+}
+
+template<class Rows, class Key, class Check>
+bool valid_ordered(const Rows& rows, int limit, Key key, Check check) {
+    if (rows.size() > limit) return false;
+    const typename Rows::value_type* previous = nullptr;
+    for (const auto& row : rows) {
+        if (!known_fields(row) || !check(row) || (previous && !(key(*previous) < key(row)))) return false;
+        previous = &row;
+    }
+    return true;
+}
+
+bool valid_procfs(const v1::ProcfsMetrics& p) {
+    if (!known_fields(p) || p.ByteSizeLong() > max_procfs_bytes) return false;
+    if (p.has_load() && (!known_fields(p.load()) || !nonnegative(p.load().one()) ||
+                         !nonnegative(p.load().five()) || !nonnegative(p.load().fifteen()))) return false;
+    return valid_ordered(p.cores(), max_cores, [](const auto& r) { return r.cpu_id(); },
+                         [](const auto& r) { return percent(r.percent()); }) &&
+        valid_ordered(p.disks(), max_devices, [](const auto& r) { return std::pair{r.major(), r.minor()}; },
+                      [](const auto& r) {
+            return valid_metric_name(r.name(), max_disk_name) && nonnegative(r.read_bytes_per_sec()) &&
+                nonnegative(r.write_bytes_per_sec()) && nonnegative(r.reads_per_sec()) && nonnegative(r.writes_per_sec());
+        }) && valid_ordered(p.interfaces(), max_devices, [](const auto& r) -> const auto& { return r.name(); },
+                            [](const auto& r) {
+            return valid_metric_name(r.name(), max_interface_name) && nonnegative(r.rx_bytes_per_sec()) &&
+                nonnegative(r.tx_bytes_per_sec()) && nonnegative(r.rx_packets_per_sec()) && nonnegative(r.tx_packets_per_sec());
+        }) && valid_ordered(p.softirqs(), max_softirqs, [](const auto& r) -> const auto& { return r.name(); },
+                            [](const auto& r) { return valid_metric_name(r.name(), max_softirq_name) && nonnegative(r.events_per_sec()); });
+}
+
+template<class Rows, class Print>
+void json_array(std::ostream& out, const Rows& rows, Print print) {
+    out << '[';
+    bool first = true;
+    for (const auto& row : rows) {
+        if (!std::exchange(first, false)) out << ',';
+        print(row);
+    }
+    out << ']';
+}
+
+void procfs_json(std::ostream& out, const v1::ProcfsMetrics& p) {
+    out << ",\"procfs\":{\"cores\":";
+    json_array(out, p.cores(), [&out](const auto& r) {
+        out << "{\"cpu_id\":" << r.cpu_id() << ",\"percent\":" << r.percent() << '}';
+    });
+    if (p.has_load()) out << ",\"load\":{\"one\":" << p.load().one() << ",\"five\":" << p.load().five()
+                          << ",\"fifteen\":" << p.load().fifteen() << '}';
+    out << ",\"disks\":";
+    json_array(out, p.disks(), [&out](const auto& r) {
+        out << "{\"major\":" << r.major() << ",\"minor\":" << r.minor() << ",\"name\":\"" << r.name()
+            << "\",\"read_bytes_per_sec\":" << r.read_bytes_per_sec() << ",\"write_bytes_per_sec\":" << r.write_bytes_per_sec()
+            << ",\"reads_per_sec\":" << r.reads_per_sec() << ",\"writes_per_sec\":" << r.writes_per_sec() << '}';
+    });
+    out << ",\"interfaces\":";
+    json_array(out, p.interfaces(), [&out](const auto& r) {
+        out << "{\"name\":\"" << r.name() << "\",\"rx_bytes_per_sec\":" << r.rx_bytes_per_sec()
+            << ",\"tx_bytes_per_sec\":" << r.tx_bytes_per_sec() << ",\"rx_packets_per_sec\":" << r.rx_packets_per_sec()
+            << ",\"tx_packets_per_sec\":" << r.tx_packets_per_sec() << '}';
+    });
+    out << ",\"softirqs\":";
+    json_array(out, p.softirqs(), [&out](const auto& r) {
+        out << "{\"name\":\"" << r.name() << "\",\"events_per_sec\":" << r.events_per_sec() << '}';
+    });
+    out << '}';
+}
+} // namespace
+
 bool valid_sample(const v1::MonitorInfo& s) {
     const auto& key = s.sample_id();
     const auto cpu = s.cpu_percent().value();
     return valid_host(s.host_id()) && s.ts_ms() > 0 && key.size() == 32 &&
         std::all_of(key.begin(), key.end(), [](char c) {
             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        }) && s.has_cpu_percent() && std::isfinite(cpu) && cpu >= 0 && cpu <= 100 &&
+        }) && s.has_cpu_percent() && percent(cpu) &&
         s.logical_cpu_count() > 0 && s.mem_total_bytes() > 0 &&
-        s.has_mem_available_bytes() && s.mem_available_bytes().value() <= s.mem_total_bytes();
+        s.has_mem_available_bytes() && s.mem_available_bytes().value() <= s.mem_total_bytes() &&
+        (!s.has_procfs() || valid_procfs(s.procfs()));
 }
 
 bool valid_ack(const v1::MonitorInfo& s, const v1::PushReply& ack) {
@@ -63,7 +142,9 @@ std::string sample_json(const v1::MonitorInfo& s) {
         << "\",\"ts_ms\":" << s.ts_ms() << ",\"cpu_percent\":" << s.cpu_percent().value()
         << ",\"logical_cpu_count\":" << s.logical_cpu_count()
         << ",\"mem_total_bytes\":" << s.mem_total_bytes()
-        << ",\"mem_available_bytes\":" << s.mem_available_bytes().value() << '}';
+        << ",\"mem_available_bytes\":" << s.mem_available_bytes().value();
+    if (s.has_procfs()) procfs_json(out, s.procfs());
+    out << '}';
     return out.str();
 }
 } // namespace lite
