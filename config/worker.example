@@ -1,0 +1,7 @@
+# Copy to a local .conf. Forward this loopback port over SSH to the Manager.
+endpoint=127.0.0.1:50052
+host_id=linux-node-01
+interval_ms=5000
+deadline_ms=2000
+# Attempts, not successes. 0 runs continuously. Initial CPU warmup is not sent.
+count=5

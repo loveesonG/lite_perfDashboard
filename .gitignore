@@ -1,0 +1,14 @@
+/build*/
+/out/
+/CMakeUserPresets.json
+/compile_commands.json
+*.conf
+*.local
+.env
+.env.*
+*.pem
+*.key
+*.log
+*.sock
+*.pid
+*.sql.gz

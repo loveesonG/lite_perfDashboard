@@ -1,0 +1,25 @@
+syntax = "proto3";
+package lite.v1;
+import "google/protobuf/wrappers.proto";
+
+// The host alias is configured, never inferred from a public IP.
+message MonitorInfo {
+  string host_id = 1;
+  int64 ts_ms = 2; // UTC Unix milliseconds at the end of the sample window.
+  google.protobuf.DoubleValue cpu_percent = 3;
+  uint32 logical_cpu_count = 4;
+  uint64 mem_total_bytes = 5;
+  google.protobuf.UInt64Value mem_available_bytes = 6;
+  string sample_id = 7; // 128 bits as 32 lowercase hexadecimal characters.
+}
+message PushReply {
+  uint64 record_id = 1;
+  string sample_id = 2;
+}
+message LatestRequest { string host_id = 1; }
+message Record {
+  uint64 record_id = 1;
+  MonitorInfo sample = 2;
+}
+service PushService { rpc Push(MonitorInfo) returns (PushReply); }
+service QueryService { rpc GetLatest(LatestRequest) returns (Record); }

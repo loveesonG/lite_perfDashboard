@@ -1,0 +1,7 @@
+# Copy to a local .conf; only authenticated tunnels should reach this listener.
+listen=127.0.0.1:50052
+# Dedicated local MySQL instance. The application needs SELECT and INSERT only.
+db_socket=/run/lite-mysql/mysql.sock
+db_user=lite_perf_app
+# A single line, owned by the Manager user, mode 0600. Never put it in Git.
+db_password_file=/run/lite-manager/mysql.key
