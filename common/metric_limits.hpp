@@ -3,6 +3,7 @@
 #include <string_view>
 
 namespace lite {
+inline constexpr int max_gpus = 64;
 inline constexpr int max_cores = 8192;
 inline constexpr int max_devices = 4096;
 inline constexpr int max_softirqs = 256;

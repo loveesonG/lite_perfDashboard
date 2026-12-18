@@ -7,3 +7,7 @@ db_user=lite_perf_app
 db_password_file=/run/lite-manager/mysql.key
 # Milliseconds since the last new receipt; default 15000 (three 5 s intervals).
 offline_after_ms=15000
+# 0 disables pooling. Wait timeout covers queueing only, not SQL execution.
+db_pool_size=16
+db_pool_wait_ms=250
+db_stmt_cache=0

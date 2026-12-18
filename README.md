@@ -4,7 +4,7 @@
 
 ```text
 lite_perfDashboard/
-├── worker/          # 读取 procfs、计算速率、上报和重试
+├── worker/          # procfs、可选 eBPF 和 GPU 采集、上报和重试
 ├── manager/         # 接收数据、读写 MySQL、提供查询接口
 ├── client/          # lite_query 命令行客户端
 ├── common/          # 配置解析、样本校验、评分规则
@@ -29,7 +29,9 @@ lite_query  ── 查询 ──┘
 | --- | --- | --- |
 | 开发语言 | C++20 | 实现采集端、管理端和命令行查询工具 |
 | 指标采集 | Linux procfs、`sysconf` | 获取 CPU、内存、负载、磁盘、网络和软中断数据 |
+| 可选采集 | libbpf、NVIDIA NVML | 统计内核事件和读取显卡传感器 |
 | 进程通信 | gRPC、Protocol Buffers | 定义消息和接口，传输采样数据与查询结果 |
+| 独立压测 | C++ 并发客户端、Python 3 | 启动临时实例、测量 Push 延迟和吞吐、对账 |
 | 数据存储 | MySQL、InnoDB | 保存采样记录，按主机和时间检索数据 |
 | 跨机连接 | OpenSSH | 通过 SSH 端口转发连接远端 Manager |
 | 编译与测试 | CMake、pkg-config、CTest | 查找依赖、编译程序、运行单元测试 |
@@ -41,7 +43,8 @@ lite_query  ── 查询 ──┘
 - **构建工具**：CMake 3.20 及以上、Make、pkg-config。
 - **通信依赖**：gRPC C++ 和 Protobuf 开发库，以及 `protoc`、`grpc_cpp_plugin`。
 - **数据库**：MySQL 8.0.18 及以上、MySQL 客户端和开发库。仅管理主机需要安装，纯采集端不需要。
-- **采集权限**：普通用户可读取 `/proc`，无需加载内核模块或使用 `sudo`。
+- **采集权限**：基础采集只需普通用户能读取 `/proc`，无需加载内核模块。
+- **可选依赖**：GPU 需要 NVIDIA 驱动和 `libnvidia-ml.so.1`；eBPF 需要 Clang、libbpf 和内核跟踪权限。独立压测需要 Python 3、MySQL 服务端和客户端。首次运行不用启用这些扩展。
 - **多机部署**：采集端需要 OpenSSH 客户端，并能通过 SSH 登录管理主机。单机运行不需要 SSH。
 
 ## 1. 安装依赖并编译
@@ -267,8 +270,54 @@ EOF
 | 磁盘 | `/proc/diskstats` | 每个设备的读写 B/s、读写 IOPS |
 | 网络 | `/proc/net/dev` | 每个接口的收发 B/s、收发包数/s |
 | 软中断 | `/proc/softirqs` | 各类软中断每秒发生次数，按核求差后汇总 |
+| eBPF | Linux raw tracepoint | 整机调度切换、任务创建（含线程）、TCP 重传跟踪点的事件次数/s，不是包数或字节数 |
+| GPU | NVIDIA NVML | 按 UUID 读取利用率（%）、总显存、已用显存和驱动保留显存（B，已用不含保留）、温度（°C）和功耗（W） |
 
 速率按两次读取之间的实际时间计算。新增设备或计数器重置后需要重新预热，缺测不填零。磁盘可能同时列出整盘和分区，网卡包含回环和虚拟接口，不能直接相加作为整机吞吐。
+
+## 可选采集
+
+先跑通基础链路。已有部署先更新 Manager 和查询端，再给 Worker 开启新指标。复用 `procfs_wire`，不需要改表。不要用旧版 Manager 接收带新字段的样本。
+
+- **GPU**：在采集主机确认 `nvidia-smi` 能读到显卡，在 `worker.conf` 中加入 `gpu=1`，重新启动 Worker。无需 CUDA 开发包。仅报告可读的传感器，按 UUID 排序，最多支持 64 张卡。驱动缺少 `nvmlDeviceGetMemoryInfo_v2` 时省略显存字段，避免把驱动保留量计入已用量。
+- **eBPF**：在采集主机执行下面的编译命令，并在 `worker.conf` 中加入 `ebpf=1`。程序只统计三个事件，不改 TC，不采集报文内容。退出时释放跟踪点。
+
+```bash
+sudo apt install -y clang libbpf-dev xxd
+cmake -S . -B build-events -DCMAKE_BUILD_TYPE=Release -DLITE_BUILD_MANAGER=OFF -DLITE_ENABLE_EBPF=ON
+cmake --build build-events --target lite_worker -j2
+./build-events/lite_worker "$HOME/.lite-demo/worker.conf"
+```
+
+运行 eBPF 需要管理员为可信 Worker 授予内核要求的权限（通常为 `CAP_BPF`、`CAP_PERFMON`）。未编译、权限不足或跟踪点不全时，跳过整组内核指标；无驱动或无可读显卡时跳过 GPU。基础采集继续，启动时不可用的库或跟踪点在修复后需重启 Worker。用 `latest --json` 或 `history --json` 查看 `sample.procfs.ebpf` 和 `sample.procfs.gpus`。缺失与实测零值不同，二者不参与健康评分。
+
+## 独立性能压测
+
+在有 MySQL 的测试机上，以普通用户从项目根目录运行。脚本在 `/tmp` 创建独立数据目录，禁用 MySQL 网络和二进制日志，使用随机回环端口启动临时 Manager。无需提供数据库密码或现有配置。测试仍会消耗本机 CPU 和磁盘资源。
+
+```bash
+cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=Release -DLITE_BUILD_BENCHMARK=ON
+cmake --build build-bench --target lite_manager push_bench -j2
+python3 tests/benchmark.py build-bench 1200
+```
+
+每档并发 1、2、4、8、16，共用一个 gRPC 通道，每线程一次只发一条。每档先预热 32 条，再发送指定总数（16 的倍数，最多 20000）。合成帧含全部指标；不重试。每行 JSON 输出成功吞吐 `qps`、成功请求的延迟分位数（毫秒）、状态码和 SQL 对账结果。`exact=true` 表示主机、样本 ID 和入库 ID 逐条匹配；最后的 `stopped=true` 表示临时服务已退出。结果不包含实际采集、跨机传输或历史查询耗时。
+
+### 同条件对比短连接与连接池
+
+```bash
+python3 tests/pool_compare.py build-bench --requests 4800 --pairs 4
+```
+
+同一套带统计的 Manager 和客户端交替跑两种模式，A 为短连接，B 为最多 16 个连接。每轮重新创建临时数据库，每个并发档先预热再取计数器基线。逐档输出 JSON，`created` 是计时区间内新建的业务连接数，另用 MySQL 的 `Connections` 增量核对；`acquire_us` 是每请求从开始申请到可用的平均微秒数（包括排队、存活检查和必要的建连），`release_us` 是归还或关闭的平均微秒数。`connect_us` 仅统计实际建连的平均耗时，无建连时为 `null`。这些是线程耗时，不是 CPU 时间。对比各档多轮中位数，不要把短测峰值当作持续容量。
+
+### 对比 INSERT 预编译语句复用
+
+```bash
+python3 tests/pool_compare.py build-bench --statement --requests 4800 --pairs 4
+```
+
+两组都用 16 个连接、等待上限 250 毫秒。A 每次写入重新预编译，B 每条连接只在第一次写入时预编译。`stmt_hits` 是复用次数，`stmt_setup_us` 是每请求获取语句的平均微秒数（含必要的初始化和预编译，不含参数绑定、执行和关闭）。`mysql_stmt` 记录计时窗口内 MySQL 实际的预编译、执行、关闭和自动重编译次数。预热后已存在的语句可继续复用，关闭连接时才释放。
 
 ## 配置说明
 
@@ -279,9 +328,13 @@ EOF
 | Manager | `listen` | 必填，监听 `127.0.0.1:端口` |
 | Manager | `db_socket`、`db_user`、`db_password_file` | 必填，本机 MySQL socket 路径、非 root 用户、密码文件路径 |
 | Manager | `offline_after_ms` | 默认 15000 毫秒 |
+| Manager | `db_pool_size` | 读写共用的连接上限，默认 16，按需建立；1–128 启用，0 恢复每次请求新建连接 |
+| Manager | `db_pool_wait_ms` | 池满时最多排队的毫秒数，默认 250，范围 1–5000；不含建连和 SQL 时间 |
+| Manager | `db_stmt_cache` | 默认 0；设为 1 后每个池连接最多保留一个 INSERT 语句，关闭连接池时无效，不缓存查询结果 |
 | Worker、Query | `endpoint` | 必填，本机 Manager 或 SSH 转发地址 |
 | Worker、Query | `deadline_ms` | 单次请求超时，默认 2000 毫秒；Worker 要求小于采样周期 |
 | Worker | `host_id` | 必填，区分大小写，1–64 个英文字母、数字、点、下划线或连字符 |
+| Worker | `ebpf`、`gpu` | 各自默认 0，设为 1 开启对应采集 |
 | Worker | `interval_ms`、`count` | 默认每 5000 毫秒采集一次；`count` 默认 0，持续运行，正数表示上报次数 |
 | Worker | `max_attempts`、`backoff_ms`、`retry_budget_ms` | 默认最多尝试 3 次，初始退避上限 100 毫秒；默认周期和超时下，每帧总预算 4000 毫秒 |
 

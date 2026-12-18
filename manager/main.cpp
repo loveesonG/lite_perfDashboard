@@ -1,4 +1,5 @@
 #include "manager/services.hpp"
+#include "common/metric_limits.hpp"
 #include <grpcpp/grpcpp.h>
 #include <chrono>
 #include <csignal>
@@ -15,6 +16,9 @@ int main(int argc, char** argv) try {
     ::sigemptyset(&stops);
     ::sigaddset(&stops, SIGTERM);
     ::sigaddset(&stops, SIGINT);
+#ifdef LITE_POOL_METRICS
+    ::sigaddset(&stops, SIGUSR1);
+#endif
     if (::pthread_sigmask(SIG_BLOCK, &stops, nullptr) != 0)
         throw std::runtime_error("cannot block shutdown signals");
 
@@ -25,7 +29,8 @@ int main(int argc, char** argv) try {
     lite::QueryService query(store);
     grpc::ServerBuilder builder;
     builder.AddChannelArgument(GRPC_ARG_ALLOW_REUSEPORT, 0);
-    builder.SetMaxReceiveMessageSize(64 * 1024);
+    // Leave room for the bounded host ID, sample key and scalar fields.
+    builder.SetMaxReceiveMessageSize(static_cast<int>(lite::max_procfs_bytes) + 512);
     int port = 0;
     builder.AddListeningPort(endpoint, grpc::InsecureServerCredentials(), &port);
     builder.RegisterService(&push);
@@ -34,7 +39,17 @@ int main(int argc, char** argv) try {
     if (!server || !port) throw std::runtime_error("cannot start Manager");
     std::cout << "READY port=" << port << std::endl;
     int signo{};
-    const int result = ::sigwait(&stops, &signo);
+    int result{};
+    for (;;) {
+        result = ::sigwait(&stops, &signo);
+#ifdef LITE_POOL_METRICS
+        if (!result && signo == SIGUSR1) {
+            store.print_pool_stats();
+            continue;
+        }
+#endif
+        break;
+    }
     server->Shutdown(std::chrono::system_clock::now() + std::chrono::seconds(5));
     server->Wait();
     if (result != 0) throw std::runtime_error("signal wait failed");

@@ -3,6 +3,7 @@
 #include "common/sample.hpp"
 #include "monitor.grpc.pb.h"
 #include "worker/procfs.hpp"
+#include "worker/optional.hpp"
 #include "worker/retry.hpp"
 #include <cerrno>
 #include <chrono>
@@ -49,7 +50,9 @@ private:
 };
 
 class Collector {
+    lite::Extras extras_;
 public:
+    explicit Collector(const lite::WorkerConfig& cfg) : extras_(cfg.ebpf, cfg.gpu) {}
     std::optional<lite::v1::MonitorInfo> collect(const std::string& host, bool warmup = false) {
         const auto stat = read_proc("/proc/stat", lite::parse_cpus);
         if (warmup && !stat.total) throw std::runtime_error("cannot establish CPU baseline");
@@ -62,13 +65,14 @@ public:
         const auto net_rates = net_.observe(std::move(net), net_clock_.next());
         auto soft = read_proc("/proc/softirqs", lite::parse_softirqs);
         const auto soft_rates = soft_.observe(std::move(soft), soft_clock_.next());
-        if (!cpu) return std::nullopt;
+        lite::v1::MonitorInfo s;
+        extras_.collect(*s.mutable_procfs(), warmup);
+        if (!cpu || warmup) return std::nullopt;
         const auto mem = read_proc("/proc/meminfo", lite::parse_memory);
         const long online = ::sysconf(_SC_NPROCESSORS_ONLN);
         const auto end = std::chrono::system_clock::now().time_since_epoch();
         if (!mem || online <= 0 || online > std::numeric_limits<std::uint32_t>::max()) return std::nullopt;
 
-        lite::v1::MonitorInfo s;
         s.set_host_id(host);
         s.set_ts_ms(std::chrono::duration_cast<std::chrono::milliseconds>(end).count());
         s.set_sample_id(lite::new_sample_id());
@@ -148,7 +152,7 @@ int run(const lite::WorkerConfig& config) {
     if (::pthread_sigmask(SIG_BLOCK, &stops, nullptr) != 0)
         throw std::runtime_error("cannot block shutdown signals");
     auto stub = lite::v1::PushService::NewStub(lite::make_channel(config.client));
-    Collector collector;
+    Collector collector(config);
     (void)collector.collect(config.host, true);
     auto tick = Clock::now() + config.interval;
     std::cout << "{\"event\":\"warmup\",\"interval_ms\":" << config.interval.count() << '}' << std::endl;

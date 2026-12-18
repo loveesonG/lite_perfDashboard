@@ -91,6 +91,8 @@ WorkerConfig parse_worker_config(std::istream& in) {
     WorkerConfig w;
     w.client = client_settings(cfg);
     w.host = take(cfg, "host_id");
+    w.ebpf = number(cfg, "ebpf", 0, 0, 1) != 0;
+    w.gpu = number(cfg, "gpu", 0, 0, 1) != 0;
     w.interval = std::chrono::milliseconds(number(cfg, "interval_ms", 5000, 100, 86400000));
     w.count = number(cfg, "count", 0, 0, 1000000000);
     if (!valid_host(w.host) || w.client.deadline >= w.interval)
@@ -123,6 +125,9 @@ ManagerConfig manager_config(const std::string& file) {
     m.user = take(cfg, "db_user");
     const auto path = take(cfg, "db_password_file");
     m.offline_after_ms = number(cfg, "offline_after_ms", 15000, 100, 86400000);
+    m.db_pool_size = number(cfg, "db_pool_size", 16, 0, 128);
+    m.db_pool_wait_ms = number(cfg, "db_pool_wait_ms", 250, 1, 5000);
+    m.db_stmt_cache = number(cfg, "db_stmt_cache", 0, 0, 1) != 0;
     finish(cfg);
     if (m.socket.front() != '/' || m.socket.size() >= sizeof(sockaddr_un::sun_path) ||
         !valid_host(m.user) || m.user == "root" || path.front() != '/')

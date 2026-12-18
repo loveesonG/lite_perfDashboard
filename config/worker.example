@@ -9,3 +9,6 @@ count=5
 max_attempts=3
 backoff_ms=100
 retry_budget_ms=4000
+# Optional: 1 enables best-effort collection. eBPF requires LITE_ENABLE_EBPF.
+ebpf=0
+gpu=0

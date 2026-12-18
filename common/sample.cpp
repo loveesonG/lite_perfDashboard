@@ -45,6 +45,26 @@ bool valid_procfs(const v1::ProcfsMetrics& p) {
     if (!known_fields(p) || p.ByteSizeLong() > max_procfs_bytes) return false;
     if (p.has_load() && (!known_fields(p.load()) || !nonnegative(p.load().one()) ||
                          !nonnegative(p.load().five()) || !nonnegative(p.load().fifteen()))) return false;
+    if (p.has_ebpf()) {
+        const auto& e = p.ebpf();
+        if (!known_fields(e) || !nonnegative(e.switches_per_sec()) || !nonnegative(e.forks_per_sec()) ||
+            !nonnegative(e.tcp_retransmits_per_sec())) return false;
+    }
+    if (!valid_ordered(p.gpus(), max_gpus, [](const auto& g) -> const auto& { return g.uuid(); },
+                       [](const auto& g) {
+        return valid_metric_name(g.uuid(), 95) && g.uuid().starts_with("GPU-") && g.uuid().size() > 4 &&
+            (g.has_utilization_percent() || g.has_memory_total_bytes() || g.has_temperature_c() || g.has_power_w()) &&
+            known_fields(g.utilization_percent()) && g.utilization_percent().value() <= 100 &&
+            known_fields(g.temperature_c()) && g.temperature_c().value() <= 255 &&
+            known_fields(g.power_w()) && nonnegative(g.power_w().value()) &&
+            known_fields(g.memory_total_bytes()) && known_fields(g.memory_used_bytes()) &&
+            known_fields(g.memory_reserved_bytes()) &&
+            g.has_memory_total_bytes() == g.has_memory_used_bytes() &&
+            (!g.has_memory_reserved_bytes() || g.has_memory_total_bytes()) &&
+            (!g.has_memory_total_bytes() || (g.memory_total_bytes().value() > 0 &&
+                g.memory_used_bytes().value() <= g.memory_total_bytes().value() &&
+                g.memory_reserved_bytes().value() <= g.memory_total_bytes().value() - g.memory_used_bytes().value()));
+    })) return false;
     return valid_ordered(p.cores(), max_cores, [](const auto& r) { return r.cpu_id(); },
                          [](const auto& r) { return percent(r.percent()); }) &&
         valid_ordered(p.disks(), max_devices, [](const auto& r) { return std::pair{r.major(), r.minor()}; },
@@ -93,6 +113,25 @@ void procfs_json(std::ostream& out, const v1::ProcfsMetrics& p) {
     json_array(out, p.softirqs(), [&out](const auto& r) {
         out << "{\"name\":\"" << r.name() << "\",\"events_per_sec\":" << r.events_per_sec() << '}';
     });
+    if (p.has_ebpf()) {
+        const auto& e = p.ebpf();
+        out << ",\"ebpf\":{\"switches_per_sec\":" << e.switches_per_sec()
+            << ",\"forks_per_sec\":" << e.forks_per_sec()
+            << ",\"tcp_retransmits_per_sec\":" << e.tcp_retransmits_per_sec() << '}';
+    }
+    if (p.gpus_size()) {
+        out << ",\"gpus\":";
+        json_array(out, p.gpus(), [&out](const auto& g) {
+            out << "{\"uuid\":\"" << g.uuid() << '"';
+            if (g.has_utilization_percent()) out << ",\"utilization_percent\":" << g.utilization_percent().value();
+            if (g.has_memory_total_bytes()) out << ",\"memory_total_bytes\":" << g.memory_total_bytes().value()
+                                               << ",\"memory_used_bytes\":" << g.memory_used_bytes().value();
+            if (g.has_memory_reserved_bytes()) out << ",\"memory_reserved_bytes\":" << g.memory_reserved_bytes().value();
+            if (g.has_temperature_c()) out << ",\"temperature_c\":" << g.temperature_c().value();
+            if (g.has_power_w()) out << ",\"power_w\":" << g.power_w().value();
+            out << '}';
+        });
+    }
     out << '}';
 }
 } // namespace

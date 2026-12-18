@@ -1,5 +1,6 @@
 #include "common/config.hpp"
 #include "common/query.hpp"
+#include "worker/optional.hpp"
 #include "common/sample.hpp"
 #include <chrono>
 #include <iostream>
@@ -110,6 +111,46 @@ int main() {
     metrics.clear_softirqs();
     for (int i = 0; i <= 256; ++i) metrics.add_softirqs()->set_name("X" + std::to_string(1000 + i));
     check(!lite::valid_sample(s), "vector count cap");
+    s.clear_procfs();
+    check(!config.ebpf && !config.gpu, "optional collectors off by default");
+    bad_config(base + "ebpf=2\n");
+    bad_config(base + "gpu=yes\n");
+    std::istringstream enabled(base + "ebpf=1\ngpu=1\n");
+    const auto opts = lite::parse_worker_config(enabled);
+    check(opts.ebpf && opts.gpu, "opt in");
+    lite::EventWindow events;
+    constexpr std::uint64_t big = 1ULL << 55;
+    check(!events.observe(lite::Counts{big, 0, 2}, 1), "warmup");
+    const auto rates = events.observe(lite::Counts{big + 1, 10, 2}, 2);
+    check(rates && rates->switches_per_sec() == .5 && rates->forks_per_sec() == 5 &&
+          rates->tcp_retransmits_per_sec() == 0, "integer delta before scaling");
+    check(!events.observe(lite::Counts{2, 11, 3}, 1) && !events.observe({}, 1) &&
+          !events.observe(lite::Counts{3, 12, 3}, 1) && !events.observe(lite::Counts{4, 13, 4}, 0), "reset/gap");
+    auto& ext = *s.mutable_procfs();
+    *ext.mutable_ebpf() = *rates;
+    auto& gpu = *ext.add_gpus();
+    gpu.set_uuid("GPU-test");
+    check(!lite::valid_sample(s), "empty GPU");
+    gpu.mutable_utilization_percent()->set_value(0);
+    check(lite::sample_json(s).find("\"utilization_percent\":0") != std::string::npos &&
+          lite::sample_json(s).find("power_w") == std::string::npos, "zero and missing sensors");
+    gpu.mutable_memory_total_bytes()->set_value(1);
+    check(!lite::valid_sample(s), "partial memory pair");
+    gpu.mutable_memory_used_bytes()->set_value(2);
+    check(!lite::valid_sample(s), "impossible GPU memory");
+    gpu.mutable_memory_used_bytes()->set_value(1);
+    gpu.mutable_memory_reserved_bytes()->set_value(1);
+    check(!lite::valid_sample(s), "used plus reserved exceeds total");
+    gpu.mutable_memory_reserved_bytes()->set_value(0);
+    gpu.mutable_power_w()->set_value(std::numeric_limits<double>::infinity());
+    check(!lite::valid_sample(s), "invalid power");
+    gpu.mutable_power_w()->set_value(12.25);
+    check(decoded.ParseFromString(s.SerializeAsString()) && lite::sample_json(decoded) == lite::sample_json(s), "extras wire");
+    *ext.add_gpus() = gpu;
+    check(!lite::valid_sample(s), "duplicate GPU");
+    ext.clear_gpus();
+    ext.mutable_ebpf()->set_forks_per_sec(-1);
+    check(!lite::valid_sample(s), "negative event rate");
     s.clear_procfs();
     lite::v1::PushReply ack;
     ack.set_sample_id(s.sample_id());

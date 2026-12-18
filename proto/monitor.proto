@@ -42,12 +42,30 @@ message SoftirqRate {
   string name = 1;
   double events_per_sec = 2;
 }
+// One complete interval of host-wide tracepoint counts, not network bytes.
+message KernelRates {
+  double switches_per_sec = 1;
+  double forks_per_sec = 2;
+  double tcp_retransmits_per_sec = 3;
+}
+message GpuReading {
+  string uuid = 1;
+  google.protobuf.UInt32Value utilization_percent = 2;
+  google.protobuf.UInt64Value memory_total_bytes = 3;
+  google.protobuf.UInt64Value memory_used_bytes = 4;
+  google.protobuf.UInt32Value temperature_c = 5;
+  google.protobuf.DoubleValue power_w = 6;
+  google.protobuf.UInt64Value memory_reserved_bytes = 7; // Driver/firmware, excluded from used.
+}
+// Existing on-disk extension envelope. Fields 1..5 retain their original wire types.
 message ProcfsMetrics {
   repeated CoreCpu cores = 1; // Numeric CPU ID order, no invalid windows.
   LoadAverage load = 2;
   repeated DiskRate disks = 3; // Ordered by (major, minor).
   repeated NetRate interfaces = 4; // Ascending ASCII name.
   repeated SoftirqRate softirqs = 5; // Per vector, summed over matched CPU columns.
+  KernelRates ebpf = 6; // Absent unless all three counters are available.
+  repeated GpuReading gpus = 7; // Strictly increasing UUIDs, optional individual sensors.
 }
 message PushReply {
   uint64 record_id = 1;

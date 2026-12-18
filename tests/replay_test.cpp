@@ -38,7 +38,9 @@ Sample make_sample(const std::string& host) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    check(argc == 3 || (argc == 4 && std::string(argv[3]) == "repeat"), "usage: replay_test QUERY.conf HOST [repeat]");
+    const std::string mode = argc == 4 ? argv[3] : "";
+    check(argc == 3 || (argc == 4 && (mode == "repeat" || mode == "rebind")),
+          "usage: replay_test QUERY.conf HOST [repeat|rebind]");
     const auto config = lite::client_config(argv[1]);
     const std::string host = argv[2];
     check(lite::valid_host(host), "invalid test host");
@@ -65,7 +67,39 @@ int main(int argc, char** argv) try {
                                "bad query record");
         return row;
     };
-    if (argc == 4) {
+    if (mode == "rebind") {
+        const auto base = make_sample(host).ts_ms();
+        for (unsigned i = 0; i < 16; ++i) {
+            auto s = make_sample(i % 2 ? host : std::string(64, 'z'));
+            s.set_ts_ms(base + i);
+            s.set_logical_cpu_count(i + 1);
+            s.mutable_cpu_percent()->set_value(i * 0.25);
+            s.set_mem_total_bytes((1ULL << 40) + i);
+            s.mutable_mem_available_bytes()->set_value(i);
+            // SQL NULL, large BLOB, present but empty BLOB, small BLOB.
+            if (i % 4 == 1) {
+                for (unsigned j = 0; j < 6000; ++j) {
+                    auto* core = s.mutable_procfs()->add_cores();
+                    core->set_cpu_id(j);
+                    core->set_percent(12.5);
+                }
+                s.set_logical_cpu_count(6000);
+            } else if (i % 4 == 2) {
+                (void)s.mutable_procfs();
+            } else if (i % 4 == 3) {
+                s.mutable_procfs()->mutable_ebpf()->set_forks_per_sec(i);
+            }
+            const auto first = send(s);
+            const auto again = send(s);
+            check(first.code == Code::OK && again.code == Code::OK && first.id == again.id, "bad duplicate");
+            const auto row = latest(s.host_id(), Code::OK);
+            check(row.record_id() == first.id && row.sample().SerializeAsString() == s.SerializeAsString(),
+                  "incorrectly rebound sample");
+        }
+        std::cout << "PASS 16 rebindings and replays\n";
+        return 0;
+    }
+    if (mode == "repeat") {
         const auto row = latest(host, Code::OK);
         const auto reply = send(row.sample());
         check(reply.code == Code::OK && reply.id == row.record_id(), "replay changed ID");
@@ -123,6 +157,10 @@ int main(int argc, char** argv) try {
     auto& softirq = *metrics.add_softirqs();
     softirq.set_name("NET_RX");
     softirq.set_events_per_sec(2.5);
+    metrics.mutable_ebpf()->set_switches_per_sec(128.5);
+    auto& gpu = *metrics.add_gpus();
+    gpu.set_uuid("GPU-test");
+    gpu.mutable_utilization_percent()->set_value(0);
     const auto id = race(original, original, false);
     const auto reject = [&](auto change) {
         auto modified = original;
@@ -140,6 +178,8 @@ int main(int argc, char** argv) try {
     reject([](Sample& s) { s.mutable_procfs()->mutable_disks(0)->set_read_bytes_per_sec(128.5); });
     reject([](Sample& s) { s.mutable_procfs()->mutable_interfaces(0)->set_rx_bytes_per_sec(12.75); });
     reject([](Sample& s) { s.mutable_procfs()->mutable_softirqs(0)->set_events_per_sec(3.5); });
+    reject([](Sample& s) { s.mutable_procfs()->mutable_ebpf()->set_forks_per_sec(1); });
+    reject([](Sample& s) { s.mutable_procfs()->mutable_gpus(0)->mutable_utilization_percent()->set_value(1); });
     auto invalid = original;
     invalid.mutable_procfs()->add_cores()->set_cpu_id(0);
     check(send(invalid).code == Code::INVALID_ARGUMENT, "invalid M2 payload accepted");
@@ -150,7 +190,7 @@ int main(int argc, char** argv) try {
     other.set_host_id(host + "-other");
     const auto separate = send(other);
     check(separate.code == Code::OK && separate.id != id, "same key crossed host boundary");
-    std::cout << "fields_rejected=11 other_record_id=" << separate.id << '\n';
+    std::cout << "fields_rejected=13 other_record_id=" << separate.id << '\n';
     const auto a = make_sample(host + "-race");
     auto b = a;
     b.mutable_cpu_percent()->set_value(25.0);

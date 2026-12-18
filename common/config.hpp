@@ -17,6 +17,7 @@ struct WorkerConfig {
     std::uint32_t max_attempts{3}; // Includes the first call.
     std::chrono::milliseconds backoff{100};
     std::chrono::milliseconds retry_budget{4000};
+    bool ebpf{}, gpu{};
 };
 struct ManagerConfig {
     std::string listen;
@@ -24,6 +25,9 @@ struct ManagerConfig {
     std::string user;
     std::string password;
     std::uint32_t offline_after_ms{15000};
+    std::uint32_t db_pool_size{16}; // 0: one connection per RPC.
+    std::uint32_t db_pool_wait_ms{250};
+    bool db_stmt_cache{};
 };
 [[nodiscard]] WorkerConfig parse_worker_config(std::istream& in);
 [[nodiscard]] WorkerConfig worker_config(const std::string& file);

@@ -3,6 +3,12 @@
 #include "common/metric_limits.hpp"
 #include "common/query.hpp"
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <iostream>
+#include <exception>
+#include <mutex>
+#include <chrono>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -160,9 +166,158 @@ std::uint64_t resolve_duplicate(MYSQL* db, const v1::MonitorInfo& s) {
 }
 } // namespace
 
-std::uint64_t Store::insert(const v1::MonitorInfo& s) const {
+// Sessions run only the fixed, autocommitting statements below. No session variables,
+// temporary tables or open transactions may survive a lease. Discard on exceptions.
+struct Store::Pool {
+    using Clock = std::chrono::steady_clock;
+    const ManagerConfig& cfg;
+    std::mutex mutex;
+    std::condition_variable available;
+    struct Session {
+        explicit Session(const ManagerConfig& config) : connection(connect(config)) {}
+        Connection connection;
+        // Destruction order matters: close the statement before its MYSQL connection.
+        Statement insert{nullptr, mysql_stmt_close};
+    };
+    using Handle = std::unique_ptr<Session>;
+    std::vector<Handle> idle;
+    std::size_t open{}; // Includes slots reserved by threads connecting outside the lock.
+#ifdef LITE_POOL_METRICS
+    std::atomic<std::uint64_t> acquired{}, created{}, reused{}, stale{}, timeouts{};
+    std::atomic<std::uint64_t> acquire_ns{}, connect_ns{}, release_ns{}, waits{};
+    std::atomic<std::uint64_t> stmt_prepared{}, stmt_hits{}, stmt_setup_ns{};
+    static std::uint64_t elapsed(Clock::time_point start) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now()-start).count());
+    }
+#endif
+    explicit Pool(const ManagerConfig& config) : cfg(config) { idle.reserve(cfg.db_pool_size); }
+
+    struct Lease {
+        Pool& owner;
+        Handle handle;
+        Lease(Pool& pool, Handle db) : owner(pool), handle(std::move(db)) {}
+        Lease(const Lease&) = delete;
+        Lease& operator=(const Lease&) = delete;
+        MYSQL* get() const noexcept { return handle->connection.get(); }
+        const Statement& insert_statement(Statement& local, std::string_view sql) const {
+#ifdef LITE_POOL_METRICS
+            const auto start = Clock::now();
+#endif
+            auto& stmt = owner.cfg.db_pool_size && owner.cfg.db_stmt_cache ? handle->insert : local;
+            const bool hit = static_cast<bool>(stmt);
+            if (!hit) stmt = prepare(get(), sql);
+#ifdef LITE_POOL_METRICS
+            owner.stmt_setup_ns += elapsed(start);
+            if (hit) ++owner.stmt_hits;
+            else ++owner.stmt_prepared;
+#endif
+            return stmt;
+        }
+        ~Lease() {
+#ifdef LITE_POOL_METRICS
+            const auto start = Clock::now();
+#endif
+            if (!owner.cfg.db_pool_size) handle.reset();
+            else {
+                if (std::uncaught_exceptions() || mysql_errno(get())) handle.reset();
+                owner.release(std::move(handle));
+            }
+#ifdef LITE_POOL_METRICS
+            owner.release_ns += elapsed(start);
+#endif
+        }
+    };
+
+    void release(Handle db) {
+        {
+            std::lock_guard guard(mutex);
+            if (db) idle.push_back(std::move(db)); // Capacity reserved at startup.
+            else --open;
+        }
+        available.notify_one();
+    }
+
+    Lease acquire(Deadline deadline) {
+#ifdef LITE_POOL_METRICS
+        const auto start = Clock::now();
+#endif
+        Handle db;
+        if (cfg.db_pool_size) {
+            const auto limit = std::chrono::milliseconds(cfg.db_pool_wait_ms);
+            const auto now = std::chrono::system_clock::now();
+            if (deadline <= now) throw DbError::unavailable;
+            const auto until = Clock::now() + (std::min(deadline, now + limit) - now);
+            std::unique_lock lock(mutex);
+            const auto ready = [&] { return !idle.empty() || open < cfg.db_pool_size; };
+            if (!ready()) {
+#ifdef LITE_POOL_METRICS
+                ++waits;
+#endif
+                if (!available.wait_until(lock, until, ready)) {
+#ifdef LITE_POOL_METRICS
+                    ++timeouts;
+#endif
+                    throw DbError::unavailable;
+                }
+            }
+            if (idle.empty()) ++open;
+            else {
+                db = std::move(idle.back());
+                idle.pop_back();
+            }
+        }
+        try {
+            // MySQL 8 disables auto-reconnect by default. Replace a dead session only
+            // BEFORE issuing any business SQL. Never repeat a possibly committed write.
+            if (db && mysql_ping(db->connection.get())) {
+                db.reset();
+#ifdef LITE_POOL_METRICS
+                ++stale;
+#endif
+            }
+            if (!db) {
+#ifdef LITE_POOL_METRICS
+                const auto begin_connect = Clock::now();
+#endif
+                db = std::make_unique<Session>(cfg);
+#ifdef LITE_POOL_METRICS
+                connect_ns += elapsed(begin_connect);
+                ++created;
+#endif
+            }
+#ifdef LITE_POOL_METRICS
+            else ++reused;
+            ++acquired;
+            acquire_ns += elapsed(start);
+#endif
+            if (std::chrono::system_clock::now() >= deadline) throw DbError::unavailable;
+            return Lease(*this, std::move(db));
+        } catch (...) {
+            db.reset();
+            if (cfg.db_pool_size) release(std::move(db));
+            throw;
+        }
+    }
+};
+
+Store::Store(ManagerConfig cfg) : config_(std::move(cfg)), pool_(std::make_unique<Pool>(config_)) {}
+Store::~Store() = default;
+#ifdef LITE_POOL_METRICS
+void Store::print_pool_stats() const {
+    auto& p = *pool_;
+    std::lock_guard guard(p.mutex);
+    std::cout << "POOL " << config_.db_pool_size << ' ' << p.acquired << ' ' << p.created << ' '
+              << p.reused << ' ' << p.stale << ' ' << p.waits << ' ' << p.timeouts << ' '
+              << p.acquire_ns << ' ' << p.connect_ns << ' ' << p.release_ns << ' '
+              << p.stmt_prepared << ' ' << p.stmt_hits << ' ' << p.stmt_setup_ns << ' '
+              << p.open << ' ' << p.idle.size() << std::endl;
+}
+#endif
+
+std::uint64_t Store::insert(const v1::MonitorInfo& s, Deadline deadline,
+                            const std::function<bool()>& cancelled) const {
     ThreadScope thread;
-    const auto db = connect(config_);
+    const auto db = pool_->acquire(deadline);
     auto host = s.host_id();
     auto key = s.sample_id();
     auto ts = s.ts_ms();
@@ -183,10 +338,13 @@ std::uint64_t Store::insert(const v1::MonitorInfo& s) const {
                           bind_number(&cpu, MYSQL_TYPE_DOUBLE), bind_number(&cores, MYSQL_TYPE_LONG, true),
                           bind_number(&total, MYSQL_TYPE_LONGLONG, true),
                           bind_number(&available, MYSQL_TYPE_LONGLONG, true), blob};
-    const auto stmt = prepare(db.get(),
+    // Only reuse the prepared handle. Bind every pointer, length and NULL flag anew.
+    Statement local(nullptr, mysql_stmt_close);
+    const auto& stmt = db.insert_statement(local,
         "INSERT INTO server_performance (host_id,sample_id,ts,received_at,cpu_percent,"
         "logical_cpu_count,mem_total_bytes,mem_available_bytes,procfs_wire) VALUES (?,?,?,UTC_TIMESTAMP(3),?,?,?,?,?)");
     if (mysql_stmt_bind_param(stmt.get(), parameters.data())) fail(stmt.get(), "bind insert");
+    if (cancelled() || std::chrono::system_clock::now() >= deadline) throw DbError::cancelled;
     if (mysql_stmt_execute(stmt.get())) {
         // Let the unique index arbitrate concurrent writers, not a preflight SELECT.
         if (mysql_stmt_errno(stmt.get()) == ER_DUP_ENTRY) return resolve_duplicate(db.get(), s);
@@ -283,9 +441,9 @@ constexpr auto health_fields = "p.host_id,p.id,p.ts,TIMESTAMPDIFF(MICROSECOND,'1
                                "p.cpu_percent,p.mem_total_bytes,p.mem_available_bytes ";
 } // namespace
 
-v1::Record Store::latest(const std::string& host) const {
+v1::Record Store::latest(const std::string& host, Deadline deadline) const {
     ThreadScope thread;
-    const auto db = connect(config_);
+    const auto db = pool_->acquire(deadline);
     auto filter = host;
     auto parameter = input_text(filter);
     RecordColumns row;
@@ -300,9 +458,9 @@ v1::Record Store::latest(const std::string& host) const {
     return row.read(stmt.get(), result, host);
 }
 
-v1::HistoryReply Store::history(const v1::HistoryRequest& request) const {
+v1::HistoryReply Store::history(const v1::HistoryRequest& request, Deadline deadline) const {
     ThreadScope thread;
-    const auto db = connect(config_);
+    const auto db = pool_->acquire(deadline);
     auto id_limit = request.has_cursor() ? request.cursor().upper_id() : max_id(db.get());
     auto host = request.host_id();
     auto from = request.from_ms();
@@ -356,9 +514,9 @@ v1::HistoryReply Store::history(const v1::HistoryRequest& request) const {
     return reply;
 }
 
-v1::HealthReply Store::health(const std::string& host) const {
+v1::HealthReply Store::health(const std::string& host, Deadline deadline) const {
     ThreadScope thread;
-    const auto db = connect(config_);
+    const auto db = pool_->acquire(deadline);
     auto filter = host;
     auto param = input_text(filter);
     HealthColumns row;
@@ -379,9 +537,9 @@ v1::HealthReply Store::health(const std::string& host) const {
     return reply;
 }
 
-v1::RankingReply Store::ranking(std::uint32_t limit) const {
+v1::RankingReply Store::ranking(std::uint32_t limit, Deadline deadline) const {
     ThreadScope thread;
-    const auto db = connect(config_);
+    const auto db = pool_->acquire(deadline);
     v1::RankingReply reply;
     reply.set_as_of_ms(db_now(db.get()));
     reply.set_offline_after_ms(config_.offline_after_ms);
