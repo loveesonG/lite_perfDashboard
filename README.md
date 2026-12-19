@@ -236,6 +236,14 @@ ssh -NT -o ExitOnForwardFailure=yes \
 ```
 
 Worker 连接本机 `50053`，SSH 将请求转到管理主机的 `50053`。不用开放 MySQL 端口，也不要把 `endpoint` 改成公网 IP。
+认证成功后终端将保持静默，请勿关闭，另开终端继续操作。
+
+可以通过以下命令验证：
+```bash
+cd ~/lhx/workspace/perfDashboard
+ss -ltnp 'sport = :50053'
+```
+如果出现 127.0.0.1:50053 且监听进程为 ssh，说明本地转发监听已经建立。
 
 ### 3. 在第二台主机启动 Worker
 
@@ -286,7 +294,7 @@ EOF
 sudo apt install -y clang libbpf-dev xxd
 cmake -S . -B build-events -DCMAKE_BUILD_TYPE=Release -DLITE_BUILD_MANAGER=OFF -DLITE_ENABLE_EBPF=ON
 cmake --build build-events --target lite_worker -j2
-./build-events/lite_worker "$HOME/.lite-demo/worker.conf"
+sudo ./build-events/lite_worker "$HOME/.lite-demo/worker.conf" # 选取主机对应的配置文件
 ```
 
 运行 eBPF 需要管理员为可信 Worker 授予内核要求的权限（通常为 `CAP_BPF`、`CAP_PERFMON`）。未编译、权限不足或跟踪点不全时，跳过整组内核指标；无驱动或无可读显卡时跳过 GPU。基础采集继续，启动时不可用的库或跟踪点在修复后需重启 Worker。用 `latest --json` 或 `history --json` 查看 `sample.procfs.ebpf` 和 `sample.procfs.gpus`。缺失与实测零值不同，二者不参与健康评分。
